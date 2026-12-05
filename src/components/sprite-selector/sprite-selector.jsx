@@ -45,6 +45,7 @@ const SpriteSelectorComponent = function (props) {
         editingTarget,
         hoveredTarget,
         intl,
+        isDreamerReadOnly,
         onChangeSpriteDirection,
         onChangeSpriteName,
         onChangeSpriteRotationStyle,
@@ -83,7 +84,7 @@ const SpriteSelectorComponent = function (props) {
 
             <SpriteInfo
                 direction={selectedSprite.direction}
-                disabled={spriteInfoDisabled}
+                disabled={spriteInfoDisabled || isDreamerReadOnly}
                 name={selectedSprite.name}
                 rotationStyle={selectedSprite.rotationStyle}
                 size={selectedSprite.size}
@@ -112,36 +113,38 @@ const SpriteSelectorComponent = function (props) {
                 onExportSprite={onExportSprite}
                 onSelectSprite={onSelectSprite}
             />
-            <ActionMenu
-                className={styles.addButton}
-                img={spriteIcon}
-                moreButtons={[
-                    {
-                        title: intl.formatMessage(messages.addSpriteFromFile),
-                        img: fileUploadIcon,
-                        onClick: onFileUploadClick,
-                        fileAccept: '.svg, .png, .bmp, .jpg, .jpeg, .sprite2, .sprite3, .gif',
-                        fileChange: onSpriteUpload,
-                        fileInput: spriteFileInput,
-                        fileMultiple: true
-                    }, {
-                        title: intl.formatMessage(messages.addSpriteFromSurprise),
-                        img: surpriseIcon,
-                        onClick: onSurpriseSpriteClick // TODO need real function for this
-                    }, {
-                        title: intl.formatMessage(messages.addSpriteFromPaint),
-                        img: paintIcon,
-                        onClick: onPaintSpriteClick // TODO need real function for this
-                    }, {
-                        title: intl.formatMessage(messages.addSpriteFromLibrary),
-                        img: searchIcon,
-                        onClick: onNewSpriteClick
-                    }
-                ]}
-                title={intl.formatMessage(messages.addSpriteFromLibrary)}
-                tooltipPlace={isRtl(intl.locale) ? 'right' : 'left'}
-                onClick={onNewSpriteClick}
-            />
+            {!isDreamerReadOnly ? (
+                <ActionMenu
+                    className={styles.addButton}
+                    img={spriteIcon}
+                    moreButtons={[
+                        {
+                            title: intl.formatMessage(messages.addSpriteFromFile),
+                            img: fileUploadIcon,
+                            onClick: onFileUploadClick,
+                            fileAccept: '.svg, .png, .bmp, .jpg, .jpeg, .sprite2, .sprite3, .gif',
+                            fileChange: onSpriteUpload,
+                            fileInput: spriteFileInput,
+                            fileMultiple: true
+                        }, {
+                            title: intl.formatMessage(messages.addSpriteFromSurprise),
+                            img: surpriseIcon,
+                            onClick: onSurpriseSpriteClick // TODO need real function for this
+                        }, {
+                            title: intl.formatMessage(messages.addSpriteFromPaint),
+                            img: paintIcon,
+                            onClick: onPaintSpriteClick // TODO need real function for this
+                        }, {
+                            title: intl.formatMessage(messages.addSpriteFromLibrary),
+                            img: searchIcon,
+                            onClick: onNewSpriteClick
+                        }
+                    ]}
+                    title={intl.formatMessage(messages.addSpriteFromLibrary)}
+                    tooltipPlace={isRtl(intl.locale) ? 'right' : 'left'}
+                    onClick={onNewSpriteClick}
+                />
+            ) : null}
         </Box>
     );
 };
@@ -153,6 +156,7 @@ SpriteSelectorComponent.propTypes = {
         receivedBlocks: PropTypes.bool
     }),
     intl: intlShape.isRequired,
+    isDreamerReadOnly: PropTypes.bool,
     onChangeSpriteDirection: PropTypes.func,
     onChangeSpriteName: PropTypes.func,
     onChangeSpriteRotationStyle: PropTypes.func,

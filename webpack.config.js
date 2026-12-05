@@ -147,9 +147,12 @@ const distConfig = baseConfig.clone()
     });
 
 // build the examples and debugging tools in `build/`
+const isProductionBuild = Boolean(process.env.CI) || process.env.NODE_ENV === 'production';
+
 const buildConfig = baseConfig.clone()
     .enableDevServer(process.env.PORT || 8602)
     .merge({
+        ...(isProductionBuild ? { devtool: false } : {}),
         entry: {
             gui: './src/playground/index.jsx',
             blocksonly: './src/playground/blocks-only.jsx',
@@ -157,7 +160,20 @@ const buildConfig = baseConfig.clone()
             player: './src/playground/player.jsx'
         },
         output: {
-            path: path.resolve(__dirname, 'build')
+            path: path.resolve(__dirname, 'build'),
+            filename: 'chunks/[name].[contenthash:8].js',
+            chunkFilename: 'chunks/[name].[contenthash:8].js'
+        },
+        optimization: {
+            splitChunks: {
+                chunks: 'all',
+                minSize: 30000,
+                maxSize: 1500000,
+                maxAsyncRequests: 30,
+                maxInitialRequests: 30
+            },
+            mergeDuplicateChunks: true,
+            runtimeChunk: 'single'
         }
     })
     .addPlugin(new HtmlWebpackPlugin({
@@ -193,6 +209,10 @@ const buildConfig = baseConfig.clone()
                 from: 'extensions/**',
                 to: 'static',
                 context: 'src/examples'
+            },
+            {
+                from: '_headers',
+                to: '.'
             }
         ]
     }));

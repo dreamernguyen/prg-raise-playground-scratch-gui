@@ -82,6 +82,9 @@ class SoundEditor extends React.Component {
         document.removeEventListener('keydown', this.handleKeyPress);
     }
     handleKeyPress (event) {
+        if (this.props.isDreamerReadOnly) {
+            return;
+        }
         if (event.target instanceof HTMLInputElement) {
             // Ignore keyboard shortcuts if a text input field is focused
             return;
@@ -469,6 +472,7 @@ class SoundEditor extends React.Component {
 }
 
 SoundEditor.propTypes = {
+    isDreamerReadOnly: PropTypes.bool,
     isFullScreen: PropTypes.bool,
     name: PropTypes.string.isRequired,
     sampleRate: PropTypes.number,
@@ -489,6 +493,9 @@ const mapStateToProps = (state, {soundIndex}) => {
         sampleRate: audioBuffer.sampleRate,
         samples: audioBuffer.getChannelData(0),
         isFullScreen: state.scratchGui.mode.isFullScreen,
+        isDreamerReadOnly: Boolean(
+            state.scratchGui.mode.lockMode && state.scratchGui.mode.lockMode !== 'editor'
+        ),
         name: sound.name,
         vm: state.scratchGui.vm
     };

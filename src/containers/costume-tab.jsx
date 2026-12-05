@@ -245,6 +245,7 @@ class CostumeTab extends React.Component {
         const {
             dispatchUpdateRestore, // eslint-disable-line no-unused-vars
             intl,
+            isDreamerReadOnly,
             isRtl,
             onNewLibraryBackdropClick,
             onNewLibraryCostumeClick,
@@ -270,47 +271,49 @@ class CostumeTab extends React.Component {
             details: costume.size ? this.formatCostumeDetails(costume.size, costume.bitmapResolution) : null,
             dragPayload: costume
         })) : [];
+        const actionButtons = isDreamerReadOnly ? [] : [
+            {
+                title: intl.formatMessage(addLibraryMessage),
+                img: addLibraryIcon,
+                onClick: addLibraryFunc
+            },
+            {
+                title: intl.formatMessage(addFileMessage),
+                img: fileUploadIcon,
+                onClick: this.handleFileUploadClick,
+                fileAccept: '.svg, .png, .bmp, .jpg, .jpeg, .gif',
+                fileChange: this.handleCostumeUpload,
+                fileInput: this.setFileInput,
+                fileMultiple: true
+            },
+            {
+                title: intl.formatMessage(messages.addSurpriseCostumeMsg),
+                img: surpriseIcon,
+                onClick: addSurpriseFunc
+            },
+            {
+                title: intl.formatMessage(messages.addBlankCostumeMsg),
+                img: paintIcon,
+                onClick: this.handleNewBlankCostume
+            },
+            {
+                title: intl.formatMessage(addLibraryMessage),
+                img: searchIcon,
+                onClick: addLibraryFunc
+            }
+        ];
         return (
             <AssetPanel
-                buttons={[
-                    {
-                        title: intl.formatMessage(addLibraryMessage),
-                        img: addLibraryIcon,
-                        onClick: addLibraryFunc
-                    },
-                    {
-                        title: intl.formatMessage(addFileMessage),
-                        img: fileUploadIcon,
-                        onClick: this.handleFileUploadClick,
-                        fileAccept: '.svg, .png, .bmp, .jpg, .jpeg, .gif',
-                        fileChange: this.handleCostumeUpload,
-                        fileInput: this.setFileInput,
-                        fileMultiple: true
-                    },
-                    {
-                        title: intl.formatMessage(messages.addSurpriseCostumeMsg),
-                        img: surpriseIcon,
-                        onClick: addSurpriseFunc
-                    },
-                    {
-                        title: intl.formatMessage(messages.addBlankCostumeMsg),
-                        img: paintIcon,
-                        onClick: this.handleNewBlankCostume
-                    },
-                    {
-                        title: intl.formatMessage(addLibraryMessage),
-                        img: searchIcon,
-                        onClick: addLibraryFunc
-                    }
-                ]}
+                buttons={actionButtons}
                 dragType={DragConstants.COSTUME}
                 isRtl={isRtl}
                 items={costumeData}
+                readOnly={isDreamerReadOnly}
                 selectedItemIndex={this.state.selectedCostumeIndex}
-                onDeleteClick={target && target.costumes && target.costumes.length > 1 ?
+                onDeleteClick={!isDreamerReadOnly && target && target.costumes && target.costumes.length > 1 ?
                     this.handleDeleteCostume : null}
-                onDrop={this.handleDrop}
-                onDuplicateClick={this.handleDuplicateCostume}
+                onDrop={isDreamerReadOnly ? null : this.handleDrop}
+                onDuplicateClick={isDreamerReadOnly ? null : this.handleDuplicateCostume}
                 onExportClick={this.handleExportCostume}
                 onItemClick={this.handleSelectCostume}
             >
@@ -329,6 +332,7 @@ CostumeTab.propTypes = {
     dispatchUpdateRestore: PropTypes.func,
     editingTarget: PropTypes.string,
     intl: intlShape,
+    isDreamerReadOnly: PropTypes.bool,
     isRtl: PropTypes.bool,
     onActivateSoundsTab: PropTypes.func.isRequired,
     onCloseImporting: PropTypes.func.isRequired,
@@ -354,6 +358,9 @@ CostumeTab.propTypes = {
 
 const mapStateToProps = state => ({
     editingTarget: state.scratchGui.targets.editingTarget,
+    isDreamerReadOnly: Boolean(
+        state.scratchGui.mode.lockMode && state.scratchGui.mode.lockMode !== 'editor'
+    ),
     isRtl: state.locales.isRtl,
     sprites: state.scratchGui.targets.sprites,
     stage: state.scratchGui.targets.stage,

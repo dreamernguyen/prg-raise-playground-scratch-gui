@@ -10,6 +10,7 @@ import {setPlayer, setFullScreen} from '../reducers/mode.js';
 
 import locales from 'scratch-l10n';
 import {detectLocale} from './detect-locale';
+import dreamerLiveBridge from './dreamer-live-bridge';
 
 const composeEnhancers = window.__REDUX_DEVTOOLS_EXTENSION_COMPOSE__ || compose;
 
@@ -83,6 +84,9 @@ const AppStateHOC = function (WrappedComponent, localesOnly) {
                 initialState,
                 enhancer
             );
+            if (!localesOnly) {
+                dreamerLiveBridge.attachStore(this.store);
+            }
         }
         componentDidUpdate (prevProps) {
             if (localesOnly) return;

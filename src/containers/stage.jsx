@@ -446,8 +446,12 @@ const mapStateToProps = state => ({
     isFullScreen: state.scratchGui.mode.isFullScreen,
     isStarted: state.scratchGui.vmStatus.started,
     micIndicator: state.scratchGui.micIndicator,
-    // Do not use editor drag style in fullscreen or player mode.
-    useEditorDragStyle: !(state.scratchGui.mode.isFullScreen || state.scratchGui.mode.isPlayerOnly)
+    // Do not use editor drag style in fullscreen, player, or read-only live classroom modes.
+    useEditorDragStyle: !(
+        state.scratchGui.mode.isFullScreen ||
+        state.scratchGui.mode.isPlayerOnly ||
+        (state.scratchGui.mode.lockMode && state.scratchGui.mode.lockMode !== 'editor')
+    )
 });
 
 const mapDispatchToProps = dispatch => ({

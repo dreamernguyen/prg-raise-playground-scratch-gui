@@ -56,7 +56,14 @@ export default appTarget => {
         }
     }
 
-    if (process.env.NODE_ENV === 'production' && typeof window === 'object') {
+    const urlParams = new URLSearchParams(window.location.search);
+    const isEmbed = urlParams.get('embed') === '1' || urlParams.get('embed') === 'true';
+
+    if (isEmbed && typeof document !== 'undefined' && document.documentElement) {
+        document.documentElement.classList.add('dreamer-embed');
+    }
+
+    if (process.env.NODE_ENV === 'production' && typeof window === 'object' && !isEmbed) {
         // Warn before navigating away
         window.onbeforeunload = () => true;
     }
@@ -67,7 +74,7 @@ export default appTarget => {
             <WrappedGui
                 canEditTitle
                 isScratchDesktop
-                showTelemetryModal
+                showTelemetryModal={!isEmbed}
                 canSave={false}
                 onTelemetryModalCancel={handleTelemetryModalCancel}
                 onTelemetryModalOptIn={handleTelemetryModalOptIn}
@@ -75,7 +82,7 @@ export default appTarget => {
             /> :
             <WrappedGui
                 canEditTitle
-                backpackVisible
+                backpackVisible={!isEmbed}
                 showComingSoon={false}
                 backpackHost={backpackHost}
                 canSave={false}

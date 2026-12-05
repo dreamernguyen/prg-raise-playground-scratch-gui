@@ -175,6 +175,7 @@ class SoundTab extends React.Component {
         const {
             dispatchUpdateRestore, // eslint-disable-line no-unused-vars
             intl,
+            isDreamerReadOnly,
             isRtl,
             vm,
             onNewSoundFromLibraryClick,
@@ -219,40 +220,43 @@ class SoundTab extends React.Component {
             }
         });
 
+        const actionButtons = isDreamerReadOnly ? [] : [{
+            title: intl.formatMessage(messages.addSound),
+            img: addSoundFromLibraryIcon,
+            onClick: onNewSoundFromLibraryClick
+        }, {
+            title: intl.formatMessage(messages.fileUploadSound),
+            img: fileUploadIcon,
+            onClick: this.handleFileUploadClick,
+            fileAccept: '.wav, .mp3',
+            fileChange: this.handleSoundUpload,
+            fileInput: this.setFileInput,
+            fileMultiple: true
+        }, {
+            title: intl.formatMessage(messages.surpriseSound),
+            img: surpriseIcon,
+            onClick: this.handleSurpriseSound
+        }, {
+            title: intl.formatMessage(messages.recordSound),
+            img: addSoundFromRecordingIcon,
+            onClick: onNewSoundFromRecordingClick
+        }, {
+            title: intl.formatMessage(messages.addSound),
+            img: searchIcon,
+            onClick: onNewSoundFromLibraryClick
+        }];
+
         return (
             <AssetPanel
-                buttons={[{
-                    title: intl.formatMessage(messages.addSound),
-                    img: addSoundFromLibraryIcon,
-                    onClick: onNewSoundFromLibraryClick
-                }, {
-                    title: intl.formatMessage(messages.fileUploadSound),
-                    img: fileUploadIcon,
-                    onClick: this.handleFileUploadClick,
-                    fileAccept: '.wav, .mp3',
-                    fileChange: this.handleSoundUpload,
-                    fileInput: this.setFileInput,
-                    fileMultiple: true
-                }, {
-                    title: intl.formatMessage(messages.surpriseSound),
-                    img: surpriseIcon,
-                    onClick: this.handleSurpriseSound
-                }, {
-                    title: intl.formatMessage(messages.recordSound),
-                    img: addSoundFromRecordingIcon,
-                    onClick: onNewSoundFromRecordingClick
-                }, {
-                    title: intl.formatMessage(messages.addSound),
-                    img: searchIcon,
-                    onClick: onNewSoundFromLibraryClick
-                }]}
+                buttons={actionButtons}
                 dragType={DragConstants.SOUND}
                 isRtl={isRtl}
                 items={sounds}
+                readOnly={isDreamerReadOnly}
                 selectedItemIndex={this.state.selectedSoundIndex}
-                onDeleteClick={this.handleDeleteSound}
-                onDrop={this.handleDrop}
-                onDuplicateClick={this.handleDuplicateSound}
+                onDeleteClick={isDreamerReadOnly ? null : this.handleDeleteSound}
+                onDrop={isDreamerReadOnly ? null : this.handleDrop}
+                onDuplicateClick={isDreamerReadOnly ? null : this.handleDuplicateSound}
                 onExportClick={this.handleExportSound}
                 onItemClick={this.handleSelectSound}
             >
@@ -280,6 +284,7 @@ SoundTab.propTypes = {
     dispatchUpdateRestore: PropTypes.func,
     editingTarget: PropTypes.string,
     intl: intlShape,
+    isDreamerReadOnly: PropTypes.bool,
     isRtl: PropTypes.bool,
     onActivateCostumesTab: PropTypes.func.isRequired,
     onCloseImporting: PropTypes.func.isRequired,
@@ -306,6 +311,9 @@ SoundTab.propTypes = {
 
 const mapStateToProps = state => ({
     editingTarget: state.scratchGui.targets.editingTarget,
+    isDreamerReadOnly: Boolean(
+        state.scratchGui.mode.lockMode && state.scratchGui.mode.lockMode !== 'editor'
+    ),
     isRtl: state.locales.isRtl,
     sprites: state.scratchGui.targets.sprites,
     stage: state.scratchGui.targets.stage,

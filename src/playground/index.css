@@ -13,3 +13,11 @@ body,
 
 /* @todo: move globally? Safe / side FX, for blocks particularly? */
 * { box-sizing: border-box; }
+
+:global(.dreamer-embed) [class*="menu-bar_menu-bar"] {
+    display: none !important;
+}
+
+:global(.dreamer-embed) [class*="gui_body-wrapper"] {
+    height: 100% !important;
+}

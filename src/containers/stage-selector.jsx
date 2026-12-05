@@ -157,21 +157,24 @@ class StageSelector extends React.Component {
         this.ref = ref;
     }
     render () {
+        const { isDreamerReadOnly } = this.props;
         const componentProps = omit(this.props, [
-            'asset', 'dispatchSetHoveredSprite', 'id', 'intl',
+            'asset', 'dispatchSetHoveredSprite', 'id', 'intl', 'isDreamerReadOnly',
             'onActivateTab', 'onSelect', 'onShowImporting', 'onCloseImporting']);
         return (
             <DroppableThrottledStage
                 componentRef={this.setRef}
                 fileInputRef={this.setFileInput}
-                onBackdropFileUpload={this.handleBackdropUpload}
-                onBackdropFileUploadClick={this.handleFileUploadClick}
+                isDreamerReadOnly={isDreamerReadOnly}
+                onBackdropFileUpload={isDreamerReadOnly ? null : this.handleBackdropUpload}
+                onBackdropFileUploadClick={isDreamerReadOnly ? null : this.handleFileUploadClick}
                 onClick={this.handleClick}
-                onDrop={this.handleDrop}
-                onEmptyBackdropClick={this.handleEmptyBackdrop}
+                onDrop={isDreamerReadOnly ? null : this.handleDrop}
+                onEmptyBackdropClick={isDreamerReadOnly ? null : this.handleEmptyBackdrop}
                 onMouseEnter={this.handleMouseEnter}
                 onMouseLeave={this.handleMouseLeave}
-                onSurpriseBackdropClick={this.handleSurpriseBackdrop}
+                onNewBackdropClick={isDreamerReadOnly ? null : componentProps.onNewBackdropClick}
+                onSurpriseBackdropClick={isDreamerReadOnly ? null : this.handleSurpriseBackdrop}
                 {...componentProps}
             />
         );
@@ -189,6 +192,9 @@ StageSelector.propTypes = {
 const mapStateToProps = (state, {asset, id}) => ({
     url: asset && asset.encodeDataURI(),
     vm: state.scratchGui.vm,
+    isDreamerReadOnly: Boolean(
+        state.scratchGui.mode.lockMode && state.scratchGui.mode.lockMode !== 'editor'
+    ),
     receivedBlocks: state.scratchGui.hoveredTarget.receivedBlocks &&
             state.scratchGui.hoveredTarget.sprite === id,
     raised: state.scratchGui.blockDrag

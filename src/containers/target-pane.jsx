@@ -237,6 +237,7 @@ class TargetPane extends React.Component {
         /* eslint-disable no-unused-vars */
         const {
             dispatchUpdateRestore,
+            isDreamerReadOnly,
             isRtl,
             onActivateTab,
             onCloseImporting,
@@ -251,23 +252,25 @@ class TargetPane extends React.Component {
             <TargetPaneComponent
                 {...componentProps}
                 fileInputRef={this.setFileInput}
+                isDreamerReadOnly={isDreamerReadOnly}
                 onActivateBlocksTab={this.handleActivateBlocksTab}
-                onChangeSpriteDirection={this.handleChangeSpriteDirection}
-                onChangeSpriteName={this.handleChangeSpriteName}
-                onChangeSpriteRotationStyle={this.handleChangeSpriteRotationStyle}
-                onChangeSpriteSize={this.handleChangeSpriteSize}
-                onChangeSpriteVisibility={this.handleChangeSpriteVisibility}
-                onChangeSpriteX={this.handleChangeSpriteX}
-                onChangeSpriteY={this.handleChangeSpriteY}
-                onDeleteSprite={this.handleDeleteSprite}
-                onDrop={this.handleDrop}
-                onDuplicateSprite={this.handleDuplicateSprite}
+                onChangeSpriteDirection={isDreamerReadOnly ? null : this.handleChangeSpriteDirection}
+                onChangeSpriteName={isDreamerReadOnly ? null : this.handleChangeSpriteName}
+                onChangeSpriteRotationStyle={isDreamerReadOnly ? null : this.handleChangeSpriteRotationStyle}
+                onChangeSpriteSize={isDreamerReadOnly ? null : this.handleChangeSpriteSize}
+                onChangeSpriteVisibility={isDreamerReadOnly ? null : this.handleChangeSpriteVisibility}
+                onChangeSpriteX={isDreamerReadOnly ? null : this.handleChangeSpriteX}
+                onChangeSpriteY={isDreamerReadOnly ? null : this.handleChangeSpriteY}
+                onDeleteSprite={isDreamerReadOnly ? null : this.handleDeleteSprite}
+                onDrop={isDreamerReadOnly ? null : this.handleDrop}
+                onDuplicateSprite={isDreamerReadOnly ? null : this.handleDuplicateSprite}
                 onExportSprite={this.handleExportSprite}
-                onFileUploadClick={this.handleFileUploadClick}
-                onPaintSpriteClick={this.handlePaintSpriteClick}
+                onFileUploadClick={isDreamerReadOnly ? null : this.handleFileUploadClick}
+                onNewSpriteClick={isDreamerReadOnly ? null : componentProps.onNewSpriteClick}
+                onPaintSpriteClick={isDreamerReadOnly ? null : this.handlePaintSpriteClick}
                 onSelectSprite={this.handleSelectSprite}
-                onSpriteUpload={this.handleSpriteUpload}
-                onSurpriseSpriteClick={this.handleSurpriseSpriteClick}
+                onSpriteUpload={isDreamerReadOnly ? null : this.handleSpriteUpload}
+                onSurpriseSpriteClick={isDreamerReadOnly ? null : this.handleSurpriseSpriteClick}
             />
         );
     }
@@ -281,6 +284,7 @@ const {
 
 TargetPane.propTypes = {
     intl: intlShape.isRequired,
+    isDreamerReadOnly: PropTypes.bool,
     onCloseImporting: PropTypes.func,
     onShowImporting: PropTypes.func,
     ...targetPaneProps
@@ -289,6 +293,9 @@ TargetPane.propTypes = {
 const mapStateToProps = state => ({
     editingTarget: state.scratchGui.targets.editingTarget,
     hoveredTarget: state.scratchGui.hoveredTarget,
+    isDreamerReadOnly: Boolean(
+        state.scratchGui.mode.lockMode && state.scratchGui.mode.lockMode !== 'editor'
+    ),
     isRtl: state.locales.isRtl,
     spriteLibraryVisible: state.scratchGui.modals.spriteLibrary,
     sprites: state.scratchGui.targets.sprites,

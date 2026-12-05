@@ -44,6 +44,7 @@ const StageSelector = props => {
         dragOver,
         fileInputRef,
         intl,
+        isDreamerReadOnly,
         selected,
         raised,
         receivedBlocks,
@@ -94,37 +95,39 @@ const StageSelector = props => {
                 />
             </div>
             <div className={styles.count}>{backdropCount}</div>
-            <ActionMenu
-                className={styles.addButton}
-                img={backdropIcon}
-                moreButtons={[
-                    {
-                        title: intl.formatMessage(messages.addBackdropFromFile),
-                        img: fileUploadIcon,
-                        onClick: onBackdropFileUploadClick,
-                        fileAccept: '.svg, .png, .bmp, .jpg, .jpeg, .gif',
-                        fileChange: onBackdropFileUpload,
-                        fileInput: fileInputRef,
-                        fileMultiple: true
-                    }, {
-                        title: intl.formatMessage(messages.addBackdropFromSurprise),
-                        img: surpriseIcon,
-                        onClick: onSurpriseBackdropClick
+            {!isDreamerReadOnly ? (
+                <ActionMenu
+                    className={styles.addButton}
+                    img={backdropIcon}
+                    moreButtons={[
+                        {
+                            title: intl.formatMessage(messages.addBackdropFromFile),
+                            img: fileUploadIcon,
+                            onClick: onBackdropFileUploadClick,
+                            fileAccept: '.svg, .png, .bmp, .jpg, .jpeg, .gif',
+                            fileChange: onBackdropFileUpload,
+                            fileInput: fileInputRef,
+                            fileMultiple: true
+                        }, {
+                            title: intl.formatMessage(messages.addBackdropFromSurprise),
+                            img: surpriseIcon,
+                            onClick: onSurpriseBackdropClick
 
-                    }, {
-                        title: intl.formatMessage(messages.addBackdropFromPaint),
-                        img: paintIcon,
-                        onClick: onEmptyBackdropClick
-                    }, {
-                        title: intl.formatMessage(messages.addBackdropFromLibrary),
-                        img: searchIcon,
-                        onClick: onNewBackdropClick
-                    }
-                ]}
-                title={intl.formatMessage(messages.addBackdropFromLibrary)}
-                tooltipPlace={isRtl(intl.locale) ? 'right' : 'left'}
-                onClick={onNewBackdropClick}
-            />
+                        }, {
+                            title: intl.formatMessage(messages.addBackdropFromPaint),
+                            img: paintIcon,
+                            onClick: onEmptyBackdropClick
+                        }, {
+                            title: intl.formatMessage(messages.addBackdropFromLibrary),
+                            img: searchIcon,
+                            onClick: onNewBackdropClick
+                        }
+                    ]}
+                    title={intl.formatMessage(messages.addBackdropFromLibrary)}
+                    tooltipPlace={isRtl(intl.locale) ? 'right' : 'left'}
+                    onClick={onNewBackdropClick}
+                />
+            ) : null}
         </Box>
     );
 };
@@ -135,6 +138,7 @@ StageSelector.propTypes = {
     dragOver: PropTypes.bool,
     fileInputRef: PropTypes.func,
     intl: intlShape.isRequired,
+    isDreamerReadOnly: PropTypes.bool,
     onBackdropFileUpload: PropTypes.func,
     onBackdropFileUploadClick: PropTypes.func,
     onClick: PropTypes.func,

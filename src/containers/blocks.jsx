@@ -30,6 +30,7 @@ import { setConnectionModalExtensionId } from '../reducers/connection-modal';
 import { updateMetrics } from '../reducers/workspace-metrics';
 import { isTimeTravel2020 } from '../reducers/time-travel';
 import { openUIEvent, registerButtonCallbackEvent } from "../../../../extensions/dist/globals";
+import dreamerLiveBridge from '../lib/dreamer-live-bridge';
 
 import {
     activateTab,
@@ -147,6 +148,7 @@ class Blocks extends React.Component {
         addFunctionListener(this.workspace, 'zoom', this.onWorkspaceMetricsChange);
 
         this.attachVM();
+        dreamerLiveBridge.attachBlocksWorkspace(this.ScratchBlocks, this.workspace, this);
         // Only update blocks/vm locale when visible to avoid sizing issues
         // If locale changes while not visible it will get handled in didUpdate
         if (this.props.isVisible) {
@@ -204,6 +206,7 @@ class Blocks extends React.Component {
         }
     }
     componentWillUnmount() {
+        dreamerLiveBridge.detachBlocksWorkspace();
         this.detachVM();
         this.workspace.dispose();
         clearTimeout(this.toolboxUpdateTimeout);
@@ -280,11 +283,15 @@ class Blocks extends React.Component {
     }
 
     attachVM() {
-        this.workspace.addChangeListener(this.props.vm.blockListener);
+        if (!dreamerLiveBridge.isReadOnly()) {
+            this.workspace.addChangeListener(this.props.vm.blockListener);
+        }
         this.flyoutWorkspace = this.workspace
             .getFlyout()
             .getWorkspace();
-        this.flyoutWorkspace.addChangeListener(this.props.vm.flyoutBlockListener);
+        if (!dreamerLiveBridge.isReadOnly()) {
+            this.flyoutWorkspace.addChangeListener(this.props.vm.flyoutBlockListener);
+        }
         this.flyoutWorkspace.addChangeListener(this.props.vm.monitorBlockListener);
         this.props.vm.addListener('SCRIPT_GLOW_ON', this.onScriptGlowOn);
         this.props.vm.addListener('SCRIPT_GLOW_OFF', this.onScriptGlowOff);
@@ -347,6 +354,7 @@ class Blocks extends React.Component {
                     scrollY: this.workspace.scrollY,
                     scale: this.workspace.scale
                 });
+                dreamerLiveBridge.notifyViewportChanged();
             }, 0);
         }
     }
@@ -422,7 +430,9 @@ class Blocks extends React.Component {
             }
             log.error(error);
         }
-        this.workspace.addChangeListener(this.props.vm.blockListener);
+        if (!dreamerLiveBridge.isReadOnly()) {
+            this.workspace.addChangeListener(this.props.vm.blockListener);
+        }
 
         if (this.props.vm.editingTarget && this.props.workspaceMetrics.targets[this.props.vm.editingTarget.id]) {
             const { scrollX, scrollY, scale } = this.props.workspaceMetrics.targets[this.props.vm.editingTarget.id];
@@ -514,6 +524,7 @@ class Blocks extends React.Component {
         this.blocks = blocks;
     }
     handlePromptStart(message, defaultValue, callback, optTitle, optVarType) {
+        if (dreamerLiveBridge.isReadOnly()) return;
         const p = { prompt: { callback, message, defaultValue } };
         p.prompt.title = optTitle ? optTitle :
             this.ScratchBlocks.Msg.VARIABLE_MODAL_TITLE;
@@ -527,6 +538,7 @@ class Blocks extends React.Component {
         this.setState(p);
     }
     handleConnectionModalStart(extensionId) {
+        if (dreamerLiveBridge.isReadOnly()) return;
         let prgCustomExtensions = ['microbitRobot', 'teachableMachine'];
         if (!prgCustomExtensions.includes(extensionId)) {
             this.props.onOpenConnectionModal(extensionId);
@@ -536,6 +548,7 @@ class Blocks extends React.Component {
         this.ScratchBlocks.refreshStatusButtons(this.workspace);
     }
     handleOpenSoundRecorder() {
+        if (dreamerLiveBridge.isReadOnly()) return;
         this.props.onOpenSoundRecorder();
     }
 
@@ -561,6 +574,7 @@ class Blocks extends React.Component {
         ws.toolbox_.scrollToCategoryById('myBlocks');
     }
     handleDrop(dragInfo) {
+        if (dreamerLiveBridge.isReadOnly()) return;
         fetch(dragInfo.payload.bodyUrl)
             .then(response => response.json())
             .then(blocks => this.props.vm.shareBlocksToTarget(blocks, this.props.vm.editingTarget.id))
