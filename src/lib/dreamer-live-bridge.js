@@ -143,8 +143,7 @@ function countAllBlocks (vm) {
     return total;
 }
 
-function getActiveSpriteKey (vm) {
-    const target = vm && vm.editingTarget;
+function resolveTargetKey (target) {
     if (!target) {
         return { isStage: true, name: 'Stage' };
     }
@@ -152,6 +151,25 @@ function getActiveSpriteKey (vm) {
         isStage: Boolean(target.isStage),
         name: typeof target.getName === 'function' ? target.getName() : (target.sprite && target.sprite.name) || 'Stage'
     };
+}
+
+function getActiveSpriteKey (vm) {
+    return resolveTargetKey(vm && vm.editingTarget);
+}
+
+function computeEditingTargetPropsFingerprint (vm) {
+    const t = vm && vm.editingTarget;
+    if (!t) return '';
+    return [
+        t.isStage ? '1' : '0',
+        typeof t.getName === 'function' ? t.getName() : '',
+        Math.round((Number(t.x) || 0) * 100),
+        Math.round((Number(t.y) || 0) * 100),
+        Math.round((Number(t.direction) || 0) * 100),
+        Math.round((Number(t.size) || 100) * 100),
+        t.visible ? '1' : '0',
+        Number(t.currentCostume) || 0
+    ].join('|');
 }
 
 function resolveTargetBySpriteKey (vm, spriteKey) {
@@ -181,30 +199,46 @@ class DreamerLiveBridge {
 
         this._isReadySent = false;
         this._isApplyingRemoteState = false;
+        this._isReplayingRunCommand = false;
+        this._inGreenFlagCall = false;
+        this._inDisposeCall = false;
+        this._isProjectRunning = false;
         this._remoteEchoSuppressUntil = 0;
         this._localRevisionCounter = 0;
         this._lastEmittedJsonStr = '';
         this._lastEmittedSpriteKeyStr = '';
         this._lastActiveSpriteKeyStr = '';
+        this._lastEditingTargetPropsFingerprint = '';
+        this._lastStageFingerprint = '';
 
         this._knownTemplateAssetIds = new Set();
         this._pendingInboundQueue = [];
         this._pendingRemoteState = null;
+        this._pendingRunCommands = [];
         this._isApplyingLoopRunning = false;
 
         this._vmListenersAttached = true;
         this._blocklyPatched = false;
         this._videoPatched = false;
+        this._runtimePatched = false;
         this._origEnableVideo = null;
         this._origGetFrame = null;
+        this._origGreenFlag = null;
+        this._origStopAll = null;
+        this._origToggleScript = null;
+        this._origDispose = null;
 
         this._emitDebounceTimer = null;
+        this._runtimeSyncInterval = null;
         this._cleanupDomListeners = null;
 
         this._handleWindowMessage = this._handleWindowMessage.bind(this);
         this._handleDocumentKeyDown = this._handleDocumentKeyDown.bind(this);
+        this._handleDocumentKeyUp = this._handleDocumentKeyUp.bind(this);
         this._handleProjectChanged = this._handleProjectChanged.bind(this);
         this._handleTargetsUpdate = this._handleTargetsUpdate.bind(this);
+        this._handleProjectRunStart = this._handleProjectRunStart.bind(this);
+        this._handleProjectRunStop = this._handleProjectRunStop.bind(this);
         this._handleBlocklyWorkspaceChange = this._handleBlocklyWorkspaceChange.bind(this);
 
         if (typeof window !== 'undefined') {
@@ -213,6 +247,7 @@ class DreamerLiveBridge {
                 getSafeOriginFromUrl(document.referrer);
             window.addEventListener('message', this._handleWindowMessage);
             window.addEventListener('keydown', this._handleDocumentKeyDown, true);
+            window.addEventListener('keyup', this._handleDocumentKeyUp, true);
             window.loadScratchProject = (buffer, title) => this.loadSb3Buffer(buffer, title);
             window.__DREAMER_BRIDGE__ = this;
         }
@@ -246,8 +281,11 @@ class DreamerLiveBridge {
 
         if (this._vm) {
             this._patchVideoDevice();
+            this._patchRuntimeExecution();
             this._vm.on('PROJECT_CHANGED', this._handleProjectChanged);
             this._vm.on('targetsUpdate', this._handleTargetsUpdate);
+            this._vm.on('PROJECT_RUN_START', this._handleProjectRunStart);
+            this._vm.on('PROJECT_RUN_STOP', this._handleProjectRunStop);
         }
 
         this._maybeAnnounceReady();
@@ -255,10 +293,29 @@ class DreamerLiveBridge {
     }
 
     detachVm () {
+        if (this._runtimeSyncInterval) {
+            clearInterval(this._runtimeSyncInterval);
+            this._runtimeSyncInterval = null;
+        }
+        this._isProjectRunning = false;
         if (this._vm) {
             this._vm.removeListener('PROJECT_CHANGED', this._handleProjectChanged);
             this._vm.removeListener('targetsUpdate', this._handleTargetsUpdate);
+            this._vm.removeListener('PROJECT_RUN_START', this._handleProjectRunStart);
+            this._vm.removeListener('PROJECT_RUN_STOP', this._handleProjectRunStop);
+            if (this._runtimePatched && this._vm.runtime) {
+                const rt = this._vm.runtime;
+                if (this._origGreenFlag) rt.greenFlag = this._origGreenFlag;
+                if (this._origStopAll) rt.stopAll = this._origStopAll;
+                if (this._origToggleScript) rt.toggleScript = this._origToggleScript;
+                if (this._origDispose) rt.dispose = this._origDispose;
+            }
         }
+        this._runtimePatched = false;
+        this._origGreenFlag = null;
+        this._origStopAll = null;
+        this._origToggleScript = null;
+        this._origDispose = null;
         this._vm = null;
     }
 
@@ -307,7 +364,7 @@ class DreamerLiveBridge {
         if (!this._vm || !this._store) return;
 
         this._isReadySent = true;
-        const capabilities = ['raise_ai', 'delta_sync', 'snapshot'];
+        const capabilities = ['raise_ai', 'delta_sync', 'snapshot', 'run_sync'];
         this._postToParent({
             type: 'BRIDGE_READY',
             capabilities
@@ -382,6 +439,9 @@ class DreamerLiveBridge {
             break;
         case 'APPLY_REMOTE_STATE':
             this._enqueueRemoteState(data);
+            break;
+        case 'APPLY_RUN_COMMAND':
+            this._enqueueRunCommand(data);
             break;
         case 'REQUEST_SNAPSHOT':
             this._handleRequestSnapshot(data);
@@ -519,6 +579,13 @@ class DreamerLiveBridge {
         }
 
         this._isApplyingLoopRunning = false;
+
+        if (this._pendingRunCommands.length > 0) {
+            const queuedRuns = this._pendingRunCommands.splice(0, this._pendingRunCommands.length);
+            for (const runCmd of queuedRuns) {
+                this._applyRunCommandNow(runCmd);
+            }
+        }
     }
 
     async _applyRemoteStateNow (data) {
@@ -670,6 +737,7 @@ class DreamerLiveBridge {
         const key = getActiveSpriteKey(this._vm);
         this._lastEmittedSpriteKeyStr = JSON.stringify(key);
         this._lastActiveSpriteKeyStr = this._lastEmittedSpriteKeyStr;
+        this._lastEditingTargetPropsFingerprint = computeEditingTargetPropsFingerprint(this._vm);
     }
 
     _handleProjectChanged () {
@@ -681,12 +749,386 @@ class DreamerLiveBridge {
     _handleTargetsUpdate () {
         if (!this._vm) return;
         const keyStr = JSON.stringify(getActiveSpriteKey(this._vm));
-        if (keyStr === this._lastActiveSpriteKeyStr) return;
+        const propsFp = computeEditingTargetPropsFingerprint(this._vm);
+        const keyChanged = keyStr !== this._lastActiveSpriteKeyStr;
+        const propsChanged = !this._isProjectRunning && propsFp !== this._lastEditingTargetPropsFingerprint;
+
         this._lastActiveSpriteKeyStr = keyStr;
+        if (!this._isProjectRunning) {
+            this._lastEditingTargetPropsFingerprint = propsFp;
+        }
+        if (!keyChanged && !propsChanged) return;
 
         if (this._isApplyingRemoteState || Date.now() < this._remoteEchoSuppressUntil) return;
         if (this.isReadOnly()) return;
         this._scheduleLocalStateEmit();
+    }
+
+    _flushLocalStateBeforeRun () {
+        if (!this._vm || this.isReadOnly()) return;
+        if (this._emitDebounceTimer) {
+            clearTimeout(this._emitDebounceTimer);
+            this._emitDebounceTimer = null;
+            this._emitLocalStateNow();
+            return;
+        }
+        try {
+            const curJson = this._vm.toJSON();
+            if (curJson && curJson !== this._lastEmittedJsonStr) {
+                this._emitLocalStateNow();
+            }
+        } catch {
+            // ignore serialization failure before run
+        }
+    }
+
+    _emitRunCommand (cmd) {
+        if (!cmd || !cmd.action) return;
+        this._postToParent(Object.assign({
+            type: 'RUN_COMMAND',
+            stateRevisionHint: this._localRevisionCounter,
+            ts: Date.now()
+        }, cmd));
+    }
+
+    _projectUsesExternalOrCameraExtension () {
+        if (!this._vm || !this._vm.runtime) return false;
+        const extRegex = /(videoSensing|posenet|handpose|facemesh|teachablemachine|tm2scratch|text2speech|pose|hand|face|vision|camera)/i;
+        try {
+            const loaded = this._vm.extensionManager && this._vm.extensionManager._loadedExtensions;
+            if (loaded && typeof loaded.keys === 'function') {
+                for (const key of loaded.keys()) {
+                    if (extRegex.test(String(key))) return true;
+                }
+            }
+        } catch {
+            // ignore
+        }
+        try {
+            const targets = Array.isArray(this._vm.runtime.targets) ? this._vm.runtime.targets : [];
+            for (const target of targets) {
+                if (!target || !target.blocks || !target.blocks._blocks) continue;
+                for (const blk of Object.values(target.blocks._blocks)) {
+                    if (blk && blk.opcode && extRegex.test(String(blk.opcode))) {
+                        return true;
+                    }
+                }
+            }
+        } catch {
+            // ignore
+        }
+        return false;
+    }
+
+    _captureStageRuntimeState () {
+        if (!this._vm || !this._vm.runtime || !Array.isArray(this._vm.runtime.targets)) {
+            return null;
+        }
+        const targets = [];
+        for (const target of this._vm.runtime.targets) {
+            if (!target || !target.isOriginal) continue;
+            const vars = {};
+            if (target.variables && typeof target.variables === 'object') {
+                let varCount = 0;
+                for (const [varId, varObj] of Object.entries(target.variables)) {
+                    if (!varObj || varObj.type !== '' || varCount >= 32) continue;
+                    const val = varObj.value;
+                    if (typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean') {
+                        vars[varId] = val;
+                        varCount += 1;
+                    }
+                }
+            }
+            const effects = {};
+            if (target.effects && typeof target.effects === 'object') {
+                for (const [effKey, effVal] of Object.entries(target.effects)) {
+                    const num = Number(effVal) || 0;
+                    if (num !== 0) effects[effKey] = Math.round(num * 100) / 100;
+                }
+            }
+            targets.push({
+                isStage: Boolean(target.isStage),
+                name: typeof target.getName === 'function' ? target.getName() : 'Stage',
+                x: Math.round((Number(target.x) || 0) * 100) / 100,
+                y: Math.round((Number(target.y) || 0) * 100) / 100,
+                direction: Math.round((Number(target.direction) || 90) * 100) / 100,
+                size: Math.round((Number(target.size) || 100) * 100) / 100,
+                visible: Boolean(target.visible),
+                currentCostume: Number(target.currentCostume) || 0,
+                effects,
+                vars
+            });
+        }
+        return { targets };
+    }
+
+    _applyStageRuntimeState (stageState, forceStageSync = false) {
+        if (!this._vm || !this._vm.runtime || !stageState || !Array.isArray(stageState.targets)) {
+            return;
+        }
+        const hasActiveThreads = Boolean(this._vm.runtime.threads && this._vm.runtime.threads.length > 0);
+        if (!forceStageSync && hasActiveThreads && !this._projectUsesExternalOrCameraExtension()) {
+            return;
+        }
+
+        for (const item of stageState.targets) {
+            if (!item || typeof item !== 'object') continue;
+            const target = resolveTargetBySpriteKey(this._vm, {
+                isStage: Boolean(item.isStage),
+                name: item.name
+            });
+            if (!target) continue;
+
+            if (!target.isStage) {
+                if (typeof item.x === 'number' && typeof item.y === 'number' && typeof target.setXY === 'function') {
+                    target.setXY(item.x, item.y, true);
+                }
+                if (typeof item.direction === 'number' && typeof target.setDirection === 'function') {
+                    target.setDirection(item.direction);
+                }
+                if (typeof item.size === 'number' && typeof target.setSize === 'function') {
+                    target.setSize(item.size);
+                }
+                if (typeof item.visible === 'boolean' && typeof target.setVisible === 'function') {
+                    target.setVisible(item.visible);
+                }
+            }
+            if (typeof item.currentCostume === 'number' && typeof target.setCostume === 'function') {
+                target.setCostume(item.currentCostume);
+            }
+            if (typeof target.clearEffects === 'function') {
+                target.clearEffects();
+                if (item.effects && typeof item.effects === 'object' && typeof target.setEffect === 'function') {
+                    for (const [effKey, effVal] of Object.entries(item.effects)) {
+                        const num = Number(effVal);
+                        if (Number.isFinite(num) && num !== 0) {
+                            target.setEffect(effKey, num);
+                        }
+                    }
+                }
+            }
+            if (item.vars && typeof item.vars === 'object' && target.variables) {
+                for (const [varId, val] of Object.entries(item.vars)) {
+                    if (target.variables[varId] && target.variables[varId].type === '') {
+                        target.variables[varId].value = val;
+                    }
+                }
+            }
+        }
+
+        if (this._vm.renderer && typeof this._vm.renderer.draw === 'function') {
+            this._vm.renderer.draw();
+        }
+        if (typeof this._vm.emitTargetsUpdate === 'function') {
+            this._vm.emitTargetsUpdate(false);
+        }
+    }
+
+    _patchRuntimeExecution () {
+        if (this._runtimePatched || !this._vm || !this._vm.runtime) return;
+        const runtime = this._vm.runtime;
+        const bridge = this;
+
+        this._origGreenFlag = runtime.greenFlag ? runtime.greenFlag.bind(runtime) : null;
+        this._origStopAll = runtime.stopAll ? runtime.stopAll.bind(runtime) : null;
+        this._origToggleScript = runtime.toggleScript ? runtime.toggleScript.bind(runtime) : null;
+        this._origDispose = runtime.dispose ? runtime.dispose.bind(runtime) : null;
+
+        if (this._origDispose) {
+            runtime.dispose = function (...args) {
+                bridge._inDisposeCall = true;
+                try {
+                    return bridge._origDispose(...args);
+                } finally {
+                    bridge._inDisposeCall = false;
+                }
+            };
+        }
+
+        if (this._origGreenFlag) {
+            runtime.greenFlag = function (...args) {
+                const shouldEmit = !bridge.isReadOnly() &&
+                    !bridge._isApplyingRemoteState &&
+                    !bridge._isReplayingRunCommand;
+                if (shouldEmit) {
+                    bridge._flushLocalStateBeforeRun();
+                    bridge._emitRunCommand({ action: 'green_flag' });
+                }
+                bridge._inGreenFlagCall = true;
+                try {
+                    return bridge._origGreenFlag(...args);
+                } finally {
+                    bridge._inGreenFlagCall = false;
+                }
+            };
+        }
+
+        if (this._origStopAll) {
+            runtime.stopAll = function (...args) {
+                const shouldEmit = !bridge.isReadOnly() &&
+                    !bridge._isApplyingRemoteState &&
+                    !bridge._isReplayingRunCommand &&
+                    !bridge._inGreenFlagCall &&
+                    !bridge._inDisposeCall;
+                const result = bridge._origStopAll(...args);
+                if (shouldEmit) {
+                    const stageState = bridge._captureStageRuntimeState();
+                    bridge._lastStageFingerprint = stageState ? JSON.stringify(stageState) : '';
+                    bridge._emitRunCommand({
+                        action: 'stop_all',
+                        stageState,
+                        forceStageSync: true
+                    });
+                }
+                return result;
+            };
+        }
+
+        if (this._origToggleScript) {
+            runtime.toggleScript = function (topBlockId, opts, ...rest) {
+                const shouldEmit = Boolean(opts && opts.stackClick && topBlockId) &&
+                    !bridge.isReadOnly() &&
+                    !bridge._isApplyingRemoteState &&
+                    !bridge._isReplayingRunCommand;
+                if (shouldEmit) {
+                    bridge._flushLocalStateBeforeRun();
+                    const targetObj = (opts && opts.target) || (bridge._vm && bridge._vm.editingTarget);
+                    bridge._emitRunCommand({
+                        action: 'toggle_script',
+                        topBlockId: String(topBlockId),
+                        spriteKey: resolveTargetKey(targetObj)
+                    });
+                }
+                return bridge._origToggleScript(topBlockId, opts, ...rest);
+            };
+        }
+
+        this._runtimePatched = true;
+    }
+
+    _handleProjectRunStart () {
+        this._isProjectRunning = true;
+        if (this._runtimeSyncInterval) {
+            clearInterval(this._runtimeSyncInterval);
+            this._runtimeSyncInterval = null;
+        }
+        this._runtimeSyncInterval = setInterval(() => {
+            if (!this._vm || !this._isProjectRunning || this.isReadOnly() || this._isApplyingRemoteState) {
+                return;
+            }
+            if (!this._projectUsesExternalOrCameraExtension()) return;
+            const stageState = this._captureStageRuntimeState();
+            if (!stageState) return;
+            const fp = JSON.stringify(stageState);
+            if (fp !== this._lastStageFingerprint) {
+                this._lastStageFingerprint = fp;
+                this._emitRunCommand({
+                    action: 'stage_sync',
+                    stageState,
+                    forceStageSync: true
+                });
+            }
+        }, 350);
+    }
+
+    _handleProjectRunStop () {
+        this._isProjectRunning = false;
+        if (this._runtimeSyncInterval) {
+            clearInterval(this._runtimeSyncInterval);
+            this._runtimeSyncInterval = null;
+        }
+        if (
+            this._vm &&
+            !this.isReadOnly() &&
+            !this._isApplyingRemoteState &&
+            !this._isReplayingRunCommand &&
+            !this._inGreenFlagCall &&
+            !this._inDisposeCall
+        ) {
+            const stageState = this._captureStageRuntimeState();
+            const fp = stageState ? JSON.stringify(stageState) : '';
+            if (stageState && fp !== this._lastStageFingerprint) {
+                this._lastStageFingerprint = fp;
+                this._emitRunCommand({
+                    action: 'stage_sync',
+                    stageState,
+                    forceStageSync: true
+                });
+            }
+        }
+    }
+
+    _enqueueRunCommand (data) {
+        if (!data || !data.action) return;
+        if (this._isApplyingLoopRunning || this._pendingRemoteState) {
+            this._pendingRunCommands.push(data);
+            if (this._pendingRunCommands.length > 12) {
+                this._pendingRunCommands.splice(0, this._pendingRunCommands.length - 12);
+            }
+            return;
+        }
+        this._applyRunCommandNow(data);
+    }
+
+    _applyRunCommandNow (data) {
+        if (!this._vm || !this._vm.runtime || !data || !data.action) return;
+        this._isReplayingRunCommand = true;
+        try {
+            if (typeof this._vm.start === 'function') {
+                this._vm.start();
+            }
+            switch (data.action) {
+            case 'green_flag':
+                if (typeof this._vm.greenFlag === 'function') {
+                    this._vm.greenFlag();
+                }
+                break;
+            case 'stop_all':
+                if (typeof this._vm.stopAll === 'function') {
+                    this._vm.stopAll();
+                }
+                if (data.stageState) {
+                    this._applyStageRuntimeState(data.stageState, true);
+                }
+                break;
+            case 'toggle_script': {
+                const target = data.spriteKey
+                    ? resolveTargetBySpriteKey(this._vm, data.spriteKey)
+                    : this._vm.editingTarget;
+                if (
+                    target &&
+                    data.topBlockId &&
+                    target.blocks &&
+                    typeof target.blocks.getBlock === 'function' &&
+                    target.blocks.getBlock(data.topBlockId) &&
+                    typeof this._vm.runtime.toggleScript === 'function'
+                ) {
+                    this._vm.runtime.toggleScript(data.topBlockId, {
+                        target,
+                        stackClick: true
+                    });
+                }
+                break;
+            }
+            case 'io_key':
+                if (data.key && typeof this._vm.postIOData === 'function') {
+                    this._vm.postIOData('keyboard', {
+                        key: String(data.key),
+                        isDown: Boolean(data.isDown)
+                    });
+                }
+                break;
+            case 'stage_sync':
+                this._applyStageRuntimeState(data.stageState, Boolean(data.forceStageSync));
+                break;
+            default:
+                break;
+            }
+        } catch (err) {
+            console.warn('[DreamerLiveBridge] APPLY_RUN_COMMAND failed:', err);
+        } finally {
+            this._isReplayingRunCommand = false;
+        }
     }
 
     _handleBlocklyWorkspaceChange (event) {
@@ -1046,16 +1488,48 @@ class DreamerLiveBridge {
     }
 
     _handleDocumentKeyDown (event) {
-        if (!this.isReadOnly()) return;
-        const key = String(event.key || '').toLowerCase();
-        const isModifier = Boolean(event.ctrlKey || event.metaKey);
+        if (this.isReadOnly()) {
+            const key = String(event.key || '').toLowerCase();
+            const isModifier = Boolean(event.ctrlKey || event.metaKey);
 
-        if (BLOCKED_READONLY_KEYS.has(key) || (isModifier && BLOCKED_MODIFIER_KEYS.has(key))) {
-            event.preventDefault();
-            event.stopPropagation();
-            if (typeof event.stopImmediatePropagation === 'function') {
-                event.stopImmediatePropagation();
+            if (BLOCKED_READONLY_KEYS.has(key) || (isModifier && BLOCKED_MODIFIER_KEYS.has(key))) {
+                event.preventDefault();
+                event.stopPropagation();
+                if (typeof event.stopImmediatePropagation === 'function') {
+                    event.stopImmediatePropagation();
+                }
             }
+            return;
+        }
+
+        if (
+            this._isProjectRunning &&
+            !this._isApplyingRemoteState &&
+            !event.repeat &&
+            (event.target === document || event.target === document.body)
+        ) {
+            const key = (!event.key || event.key === 'Dead') ? String(event.keyCode) : String(event.key);
+            this._emitRunCommand({
+                action: 'io_key',
+                key: key.slice(0, 32),
+                isDown: true
+            });
+        }
+    }
+
+    _handleDocumentKeyUp (event) {
+        if (this.isReadOnly()) return;
+        if (
+            this._isProjectRunning &&
+            !this._isApplyingRemoteState &&
+            (event.target === document || event.target === document.body)
+        ) {
+            const key = (!event.key || event.key === 'Dead') ? String(event.keyCode) : String(event.key);
+            this._emitRunCommand({
+                action: 'io_key',
+                key: key.slice(0, 32),
+                isDown: false
+            });
         }
     }
 }
