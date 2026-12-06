@@ -200,6 +200,9 @@ class DreamerLiveBridge {
         this._isReadySent = false;
         this._isApplyingRemoteState = false;
         this._isReplayingRunCommand = false;
+        this._hasExternalProject = false;
+        this._isDefaultProjectLoading = false;
+        this._defaultLoadPromise = null;
         this._inGreenFlagCall = false;
         this._inDisposeCall = false;
         this._isProjectRunning = false;
@@ -266,6 +269,32 @@ class DreamerLiveBridge {
             return true;
         }
         return false;
+    }
+
+    shouldSkipDefaultProjectLoad () {
+        if (this._hasExternalProject) return true;
+        return this._pendingInboundQueue.some(msg => msg && (
+            msg.type === 'INIT_PROJECT' ||
+            msg.type === 'LOAD_SB3' ||
+            msg.type === 'APPLY_REMOTE_STATE'
+        ));
+    }
+
+    setDefaultProjectLoading (promiseOrNull) {
+        if (!promiseOrNull) {
+            this._isDefaultProjectLoading = false;
+            this._defaultLoadPromise = null;
+            return null;
+        }
+        this._isDefaultProjectLoading = true;
+        const wrapped = Promise.resolve(promiseOrNull).finally(() => {
+            if (this._defaultLoadPromise === wrapped) {
+                this._isDefaultProjectLoading = false;
+                this._defaultLoadPromise = null;
+            }
+        });
+        this._defaultLoadPromise = wrapped;
+        return wrapped;
     }
 
     attachStore (store) {
@@ -410,6 +439,10 @@ class DreamerLiveBridge {
 
         this._parentOrigin = event.origin;
 
+        if (data.type === 'INIT_PROJECT' || data.type === 'LOAD_SB3' || data.type === 'APPLY_REMOTE_STATE') {
+            this._hasExternalProject = true;
+        }
+
         if (!this._vm) {
             this._pendingInboundQueue.push(data);
             return;
@@ -443,6 +476,16 @@ class DreamerLiveBridge {
         case 'APPLY_RUN_COMMAND':
             this._enqueueRunCommand(data);
             break;
+        case 'STOP_ALL':
+            if (this._vm && typeof this._vm.stopAll === 'function') {
+                this._isReplayingRunCommand = true;
+                try {
+                    this._vm.stopAll();
+                } finally {
+                    this._isReplayingRunCommand = false;
+                }
+            }
+            break;
         case 'REQUEST_SNAPSHOT':
             this._handleRequestSnapshot(data);
             break;
@@ -456,12 +499,16 @@ class DreamerLiveBridge {
 
     async loadSb3Buffer (buffer, title) {
         if (!buffer) return false;
+        this._hasExternalProject = true;
         if (!this._vm) {
             this._pendingInboundQueue.push({ type: 'LOAD_SB3', arrayBuffer: buffer, title });
             return false;
         }
         try {
             this._isApplyingRemoteState = true;
+            if (this._defaultLoadPromise) {
+                await this._defaultLoadPromise.catch(() => {});
+            }
             await this._vm.loadProject(buffer);
             if (title && this._store) {
                 const cleanTitle = String(title).replace(/\.sb[23]?$/i, '').slice(0, 100);
@@ -481,15 +528,19 @@ class DreamerLiveBridge {
             });
             return false;
         } finally {
-            this._remoteEchoSuppressUntil = Date.now() + 250;
+            this._remoteEchoSuppressUntil = Date.now() + 600;
             this._isApplyingRemoteState = false;
         }
     }
 
     async _handleInitProject (data) {
         if (!this._vm) return;
+        this._hasExternalProject = true;
         this._isApplyingRemoteState = true;
         try {
+            if (this._defaultLoadPromise) {
+                await this._defaultLoadPromise.catch(() => {});
+            }
             this._knownTemplateAssetIds.clear();
             if (data.assetCache && typeof data.assetCache === 'object') {
                 this._registerAssetsInStorage(data.assetCache, true);
@@ -530,7 +581,7 @@ class DreamerLiveBridge {
                 error: (err && err.message) ? err.message : String(err)
             });
         } finally {
-            this._remoteEchoSuppressUntil = Date.now() + 300;
+            this._remoteEchoSuppressUntil = Date.now() + 600;
             this._isApplyingRemoteState = false;
         }
     }
@@ -591,8 +642,12 @@ class DreamerLiveBridge {
     async _applyRemoteStateNow (data) {
         if (!this._vm) return;
 
+        this._hasExternalProject = true;
         this._isApplyingRemoteState = true;
         try {
+            if (this._defaultLoadPromise) {
+                await this._defaultLoadPromise.catch(() => {});
+            }
             if (data.extraAssets && typeof data.extraAssets === 'object') {
                 this._registerAssetsInStorage(data.extraAssets, false);
             }
@@ -741,7 +796,7 @@ class DreamerLiveBridge {
     }
 
     _handleProjectChanged () {
-        if (this._isApplyingRemoteState || Date.now() < this._remoteEchoSuppressUntil) return;
+        if (this._isDefaultProjectLoading || this._isApplyingRemoteState || Date.now() < this._remoteEchoSuppressUntil) return;
         if (this.isReadOnly()) return;
         this._scheduleLocalStateEmit();
     }
@@ -759,7 +814,7 @@ class DreamerLiveBridge {
         }
         if (!keyChanged && !propsChanged) return;
 
-        if (this._isApplyingRemoteState || Date.now() < this._remoteEchoSuppressUntil) return;
+        if (this._isDefaultProjectLoading || this._isApplyingRemoteState || Date.now() < this._remoteEchoSuppressUntil) return;
         if (this.isReadOnly()) return;
         this._scheduleLocalStateEmit();
     }
@@ -1133,7 +1188,7 @@ class DreamerLiveBridge {
 
     _handleBlocklyWorkspaceChange (event) {
         if (!event) return;
-        if (this._isApplyingRemoteState || Date.now() < this._remoteEchoSuppressUntil) return;
+        if (this._isDefaultProjectLoading || this._isApplyingRemoteState || Date.now() < this._remoteEchoSuppressUntil) return;
         if (this.isReadOnly()) return;
         if (event.isUiEvent || BLOCKLY_NON_EDIT_EVENT_TYPES.has(event.type)) return;
         if (this._workspace && typeof this._workspace.isDragging === 'function' && this._workspace.isDragging()) {
@@ -1143,7 +1198,7 @@ class DreamerLiveBridge {
     }
 
     notifyViewportChanged () {
-        if (this._isApplyingRemoteState || Date.now() < this._remoteEchoSuppressUntil) return;
+        if (this._isDefaultProjectLoading || this._isApplyingRemoteState || Date.now() < this._remoteEchoSuppressUntil) return;
         if (this.isReadOnly()) return;
         this._scheduleLocalStateEmit();
     }
@@ -1160,7 +1215,7 @@ class DreamerLiveBridge {
 
     _emitLocalStateNow () {
         if (!this._vm || this.isReadOnly()) return;
-        if (this._isApplyingRemoteState || Date.now() < this._remoteEchoSuppressUntil) return;
+        if (this._isDefaultProjectLoading || this._isApplyingRemoteState || Date.now() < this._remoteEchoSuppressUntil) return;
         if (this._workspace && typeof this._workspace.isDragging === 'function' && this._workspace.isDragging()) {
             this._scheduleLocalStateEmit();
             return;

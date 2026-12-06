@@ -13,6 +13,7 @@ import {
     onLoadedProject,
     projectError
 } from '../reducers/project-state';
+import dreamerLiveBridge from './dreamer-live-bridge';
 
 /*
  * Higher Order Component to manage events emitted by the VM
@@ -54,10 +55,16 @@ const vmManagerHOC = function (WrappedComponent) {
         loadProject () {
             const urlParams = new URLSearchParams(window.location.search);
             const project = urlParams.get('project')
+            if (!project && dreamerLiveBridge.shouldSkipDefaultProjectLoad()) {
+                this.props.onLoadedProject(this.props.loadingState, this.props.canSave);
+                setTimeout(() => this.props.onSetProjectUnchanged());
+                return Promise.resolve();
+            }
             let firstPromise = this.props.vm.loadProject(this.props.projectData);
             if (!!project) {
                 firstPromise = this.props.vm.downloadProjectFromURLDirect(project);
             }
+            dreamerLiveBridge.setDefaultProjectLoading(firstPromise);
             return firstPromise
                 .then(() => {
                     this.props.onLoadedProject(this.props.loadingState, this.props.canSave);
