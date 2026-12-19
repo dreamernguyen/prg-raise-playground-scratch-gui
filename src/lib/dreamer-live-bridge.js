@@ -1,5 +1,6 @@
 import { setDreamerLockMode } from '../reducers/mode';
 import { setProjectTitle } from '../reducers/project-title';
+import { activateTab } from '../reducers/editor-tab';
 
 export const DREAMER_LIVE_CHANNEL = 'DREAMER_LIVE_SCRATCH_V1';
 
@@ -196,6 +197,14 @@ class DreamerLiveBridge {
         this._parentOrigin = '';
         this._lockMode = LOCK_MODES.EDITOR;
         this._allowCameraAi = true;
+        this._streamPointer = false;
+        this._lastPointerEmitAt = 0;
+        this._lastPointerX = -1;
+        this._lastPointerY = -1;
+        this._isPointerDown = false;
+        this._unsubStore = null;
+        this._lastKnownTabIndex = 0;
+        this._lastEmittedTabIndex = 0;
 
         this._isReadySent = false;
         this._isApplyingRemoteState = false;
@@ -240,6 +249,10 @@ class DreamerLiveBridge {
         this._handleWindowMessage = this._handleWindowMessage.bind(this);
         this._handleWindowBlur = this._handleWindowBlur.bind(this);
         this._handleWindowFocus = this._handleWindowFocus.bind(this);
+        this._handlePointerMove = this._handlePointerMove.bind(this);
+        this._handlePointerDown = this._handlePointerDown.bind(this);
+        this._handlePointerUp = this._handlePointerUp.bind(this);
+        this._handlePointerLeave = this._handlePointerLeave.bind(this);
         this._handleDocumentKeyDown = this._handleDocumentKeyDown.bind(this);
         this._handleDocumentKeyUp = this._handleDocumentKeyUp.bind(this);
         this._handleProjectChanged = this._handleProjectChanged.bind(this);
@@ -255,10 +268,132 @@ class DreamerLiveBridge {
             window.addEventListener('message', this._handleWindowMessage);
             window.addEventListener('blur', this._handleWindowBlur);
             window.addEventListener('focus', this._handleWindowFocus);
+            window.addEventListener('pointermove', this._handlePointerMove, { passive: true });
+            window.addEventListener('pointerdown', this._handlePointerDown, { passive: true });
+            window.addEventListener('pointerup', this._handlePointerUp, { passive: true });
+            window.addEventListener('pointerleave', this._handlePointerLeave, { passive: true });
             window.addEventListener('keydown', this._handleDocumentKeyDown, true);
             window.addEventListener('keyup', this._handleDocumentKeyUp, true);
             window.loadScratchProject = (buffer, title) => this.loadSb3Buffer(buffer, title);
             window.__DREAMER_BRIDGE__ = this;
+        }
+    }
+
+    _getActiveTabIndex () {
+        if (!this._store || typeof this._store.getState !== 'function') return 0;
+        const st = this._store.getState();
+        const raw = st && st.scratchGui && st.scratchGui.editorTab
+            ? st.scratchGui.editorTab.activeTabIndex
+            : 0;
+        const num = Number(raw);
+        if (!Number.isFinite(num)) return 0;
+        const rounded = Math.round(num);
+        return rounded >= 0 && rounded <= 2 ? rounded : 0;
+    }
+
+    _setActiveTabIndex (tabIndex) {
+        if (!this._store || typeof this._store.dispatch !== 'function') return;
+        const num = Number(tabIndex);
+        const normalized = Number.isFinite(num) && num >= 0 && num <= 2 ? Math.round(num) : 0;
+        if (this._getActiveTabIndex() !== normalized) {
+            this._lastKnownTabIndex = normalized;
+            this._store.dispatch(activateTab(normalized));
+        }
+    }
+
+    _normalizePointerCoords (event) {
+        const vw = Math.max(1, (typeof window !== 'undefined' && window.innerWidth) || 1);
+        const vh = Math.max(1, (typeof window !== 'undefined' && window.innerHeight) || 1);
+        const x = Math.max(0, Math.min(1, Number(event && event.clientX) / vw));
+        const y = Math.max(0, Math.min(1, Number(event && event.clientY) / vh));
+        return {
+            x: Math.round(x * 10000) / 10000,
+            y: Math.round(y * 10000) / 10000
+        };
+    }
+
+    _emitPointerState ({ x, y, visible, pressed }) {
+        if (!this._parentOrigin) return;
+        this._postToParent({
+            type: 'POINTER_STATE',
+            x,
+            y,
+            visible: Boolean(visible),
+            pressed: Boolean(pressed),
+            ts: Date.now()
+        });
+    }
+
+    _handlePointerMove (event) {
+        if (!this._streamPointer || this.isReadOnly() || !this._parentOrigin) return;
+        const now = Date.now();
+        if (now - this._lastPointerEmitAt < 110) return;
+        const { x, y } = this._normalizePointerCoords(event);
+        if (Math.abs(x - this._lastPointerX) < 0.004 && Math.abs(y - this._lastPointerY) < 0.004) {
+            return;
+        }
+        this._lastPointerEmitAt = now;
+        this._lastPointerX = x;
+        this._lastPointerY = y;
+        this._emitPointerState({ x, y, visible: true, pressed: this._isPointerDown });
+    }
+
+    _handlePointerDown (event) {
+        if (!this._streamPointer || this.isReadOnly() || !this._parentOrigin) return;
+        this._isPointerDown = true;
+        const { x, y } = this._normalizePointerCoords(event);
+        this._lastPointerEmitAt = Date.now();
+        this._lastPointerX = x;
+        this._lastPointerY = y;
+        this._emitPointerState({ x, y, visible: true, pressed: true });
+    }
+
+    _handlePointerUp (event) {
+        if (!this._streamPointer || this.isReadOnly() || !this._parentOrigin) return;
+        this._isPointerDown = false;
+        const { x, y } = this._normalizePointerCoords(event);
+        this._lastPointerEmitAt = Date.now();
+        this._lastPointerX = x;
+        this._lastPointerY = y;
+        this._emitPointerState({ x, y, visible: true, pressed: false });
+    }
+
+    _handlePointerLeave () {
+        this._isPointerDown = false;
+        if (!this._streamPointer || !this._parentOrigin) return;
+        this._emitPointerState({
+            x: this._lastPointerX >= 0 ? this._lastPointerX : 0.5,
+            y: this._lastPointerY >= 0 ? this._lastPointerY : 0.5,
+            visible: false,
+            pressed: false
+        });
+    }
+
+    _applyWorkspaceViewport (vp) {
+        if (!this._workspace || !vp || typeof vp !== 'object') return;
+        try {
+            if (typeof vp.scale === 'number' && Number.isFinite(vp.scale) && vp.scale > 0) {
+                if (typeof this._workspace.setScale === 'function') {
+                    this._workspace.setScale(vp.scale);
+                } else {
+                    this._workspace.scale = vp.scale;
+                }
+            }
+            const nextX = typeof vp.x === 'number' && Number.isFinite(vp.x) ? vp.x : this._workspace.scrollX;
+            const nextY = typeof vp.y === 'number' && Number.isFinite(vp.y) ? vp.y : this._workspace.scrollY;
+            this._workspace.scrollX = nextX;
+            this._workspace.scrollY = nextY;
+            if (typeof this._workspace.translate === 'function') {
+                this._workspace.translate(nextX, nextY);
+            }
+            if (this._workspace.scrollbar && typeof this._workspace.scrollbar.resize === 'function') {
+                this._workspace.scrollbar.resize();
+            }
+            if (typeof this._workspace.resize === 'function') {
+                this._workspace.resize();
+            }
+        } catch {
+            // ignore viewport apply error
         }
     }
 
@@ -271,7 +406,16 @@ class DreamerLiveBridge {
     }
 
     _handleWindowBlur () {
+        this._isPointerDown = false;
         if (!this._parentOrigin) return;
+        if (this._streamPointer) {
+            this._emitPointerState({
+                x: this._lastPointerX >= 0 ? this._lastPointerX : 0.5,
+                y: this._lastPointerY >= 0 ? this._lastPointerY : 0.5,
+                visible: false,
+                pressed: false
+            });
+        }
         this._postToParent({ type: 'IFRAME_WINDOW_BLUR' });
     }
 
@@ -338,7 +482,33 @@ class DreamerLiveBridge {
     }
 
     attachStore (store) {
+        if (this._unsubStore) {
+            try {
+                this._unsubStore();
+            } catch {
+                // ignore unsubscribe error
+            }
+            this._unsubStore = null;
+        }
         this._store = store;
+        this._lastKnownTabIndex = this._getActiveTabIndex();
+        this._lastEmittedTabIndex = this._lastKnownTabIndex;
+        if (store && typeof store.subscribe === 'function') {
+            this._unsubStore = store.subscribe(() => {
+                const nextTab = this._getActiveTabIndex();
+                if (nextTab === this._lastKnownTabIndex) return;
+                this._lastKnownTabIndex = nextTab;
+                if (
+                    this._isDefaultProjectLoading ||
+                    this._isApplyingRemoteState ||
+                    Date.now() < this._remoteEchoSuppressUntil ||
+                    this.isReadOnly()
+                ) {
+                    return;
+                }
+                this._scheduleLocalStateEmit(180);
+            });
+        }
     }
 
     attachVm (vm, storage) {
@@ -509,7 +679,7 @@ class DreamerLiveBridge {
             this._handleInitProject(data);
             break;
         case 'SET_LOCK_MODE':
-            this.setLockMode(data.lockMode, data.allowCameraAi);
+            this.setLockMode(data.lockMode, data.allowCameraAi, data.streamPointer);
             break;
         case 'APPLY_REMOTE_STATE':
             this._enqueueRemoteState(data);
@@ -635,12 +805,26 @@ class DreamerLiveBridge {
         }
     }
 
-    setLockMode (lockMode, allowCameraAi) {
+    setLockMode (lockMode, allowCameraAi, streamPointer) {
         const validModes = new Set(Object.values(LOCK_MODES));
         const normalizedMode = validModes.has(lockMode) ? lockMode : LOCK_MODES.EDITOR;
         const effectiveCameraAi = typeof allowCameraAi === 'boolean'
             ? allowCameraAi
             : normalizedMode !== LOCK_MODES.LECTURE;
+
+        if (typeof streamPointer === 'boolean') {
+            const wasStreaming = this._streamPointer;
+            this._streamPointer = streamPointer;
+            if (wasStreaming && !streamPointer) {
+                this._isPointerDown = false;
+                this._emitPointerState({
+                    x: this._lastPointerX >= 0 ? this._lastPointerX : 0.5,
+                    y: this._lastPointerY >= 0 ? this._lastPointerY : 0.5,
+                    visible: false,
+                    pressed: false
+                });
+            }
+        }
 
         this._lockMode = normalizedMode;
         this._allowCameraAi = effectiveCameraAi;
@@ -702,11 +886,47 @@ class DreamerLiveBridge {
                 this._registerAssetsInStorage(data.extraAssets, false);
             }
 
-            const prevViewport = this._workspace ? {
-                x: this._workspace.scrollX,
-                y: this._workspace.scrollY,
-                scale: this._workspace.scale
-            } : null;
+            // Mode 2 (EXPLORE - Phương án A): cập nhật ngầm code mới nhưng GIỮ NGUYÊN Sprite, Tab & góc Zoom học viên đang xem
+            if (this._lockMode === LOCK_MODES.EXPLORE) {
+                if (!data.projectJson) return;
+                const projectObj = typeof data.projectJson === 'string'
+                    ? JSON.parse(data.projectJson)
+                    : data.projectJson;
+                const incomingJsonStr = JSON.stringify(projectObj);
+                const currentJsonStr = this._vm.toJSON();
+                if (incomingJsonStr === currentJsonStr) {
+                    return;
+                }
+
+                const studentSpriteKey = getActiveSpriteKey(this._vm);
+                const studentTabIndex = this._getActiveTabIndex();
+                const studentViewport = this._workspace ? {
+                    x: this._workspace.scrollX,
+                    y: this._workspace.scrollY,
+                    scale: this._workspace.scale
+                } : null;
+
+                await this._vm.loadProject(projectObj);
+
+                const restoredTarget = resolveTargetBySpriteKey(this._vm, studentSpriteKey) ||
+                    (data.activeSpriteKey ? resolveTargetBySpriteKey(this._vm, data.activeSpriteKey) : null);
+                if (restoredTarget && (!this._vm.editingTarget || this._vm.editingTarget.id !== restoredTarget.id)) {
+                    this._vm.setEditingTarget(restoredTarget.id);
+                }
+                this._setActiveTabIndex(studentTabIndex);
+
+                await new Promise(resolve => setTimeout(resolve, 0));
+                if (studentViewport) {
+                    this._applyWorkspaceViewport(studentViewport);
+                }
+                if (this._vm.renderer && (!this._vm.runtime.threads || this._vm.runtime.threads.length === 0)) {
+                    this._vm.renderer.draw();
+                }
+                this._applyWorkspaceLockState();
+                this._syncEmissionBaselines();
+                this._scheduleViewportRefresh();
+                return;
+            }
 
             if (data.projectJson) {
                 const projectObj = typeof data.projectJson === 'string'
@@ -727,26 +947,19 @@ class DreamerLiveBridge {
                 }
             }
 
-            // Allow onWorkspaceUpdate tick to settle, then restore viewport & locks
+            if (this._lockMode === LOCK_MODES.LECTURE || this._lockMode === LOCK_MODES.SPOTLIGHT_VIEWER) {
+                const targetTab = typeof data.activeTabIndex === 'number' ? data.activeTabIndex : 0;
+                this._setActiveTabIndex(targetTab);
+            }
+
+            // Allow onWorkspaceUpdate tick to settle, then apply exact teacher viewport & locks
             await new Promise(resolve => setTimeout(resolve, 0));
 
-            if (this._workspace) {
-                if (this._lockMode === LOCK_MODES.EXPLORE && prevViewport) {
-                    this._workspace.scrollX = prevViewport.x;
-                    this._workspace.scrollY = prevViewport.y;
-                    this._workspace.scale = prevViewport.scale;
-                    this._workspace.resize();
-                } else if (data.viewport && (
-                    this._lockMode === LOCK_MODES.LECTURE ||
-                    this._lockMode === LOCK_MODES.SPOTLIGHT_VIEWER
-                )) {
-                    if (typeof data.viewport.x === 'number') this._workspace.scrollX = data.viewport.x;
-                    if (typeof data.viewport.y === 'number') this._workspace.scrollY = data.viewport.y;
-                    if (typeof data.viewport.scale === 'number' && data.viewport.scale > 0) {
-                        this._workspace.scale = data.viewport.scale;
-                    }
-                    this._workspace.resize();
-                }
+            if (this._workspace && data.viewport && (
+                this._lockMode === LOCK_MODES.LECTURE ||
+                this._lockMode === LOCK_MODES.SPOTLIGHT_VIEWER
+            )) {
+                this._applyWorkspaceViewport(data.viewport);
             }
 
             if (this._vm.renderer && (!this._vm.runtime.threads || this._vm.runtime.threads.length === 0)) {
@@ -857,13 +1070,15 @@ class DreamerLiveBridge {
         const key = getActiveSpriteKey(this._vm);
         this._lastEmittedSpriteKeyStr = JSON.stringify(key);
         this._lastActiveSpriteKeyStr = this._lastEmittedSpriteKeyStr;
+        this._lastEmittedTabIndex = this._getActiveTabIndex();
+        this._lastKnownTabIndex = this._lastEmittedTabIndex;
         this._lastEditingTargetPropsFingerprint = computeEditingTargetPropsFingerprint(this._vm);
     }
 
     _handleProjectChanged () {
         if (this._isDefaultProjectLoading || this._isApplyingRemoteState || Date.now() < this._remoteEchoSuppressUntil) return;
         if (this.isReadOnly()) return;
-        this._scheduleLocalStateEmit();
+        this._scheduleLocalStateEmit(keyChanged ? 180 : 450);
     }
 
     _handleTargetsUpdate () {
@@ -881,7 +1096,7 @@ class DreamerLiveBridge {
 
         if (this._isDefaultProjectLoading || this._isApplyingRemoteState || Date.now() < this._remoteEchoSuppressUntil) return;
         if (this.isReadOnly()) return;
-        this._scheduleLocalStateEmit();
+        this._scheduleLocalStateEmit(keyChanged ? 180 : 450);
     }
 
     _flushLocalStateBeforeRun () {
@@ -1285,17 +1500,18 @@ class DreamerLiveBridge {
     notifyViewportChanged () {
         if (this._isDefaultProjectLoading || this._isApplyingRemoteState || Date.now() < this._remoteEchoSuppressUntil) return;
         if (this.isReadOnly()) return;
-        this._scheduleLocalStateEmit();
+        this._scheduleLocalStateEmit(keyChanged ? 180 : 450);
     }
 
-    _scheduleLocalStateEmit () {
+    _scheduleLocalStateEmit (delayMs = 450) {
         if (this._emitDebounceTimer) {
             clearTimeout(this._emitDebounceTimer);
         }
+        const safeDelay = Math.max(80, Number(delayMs) || 450);
         this._emitDebounceTimer = setTimeout(() => {
             this._emitDebounceTimer = null;
             this._emitLocalStateNow();
-        }, 450);
+        }, safeDelay);
     }
 
     _handleFlushLocalState (data) {
@@ -1312,7 +1528,12 @@ class DreamerLiveBridge {
                 try {
                     const curJson = this._vm.toJSON();
                     const curSpriteKeyStr = JSON.stringify(getActiveSpriteKey(this._vm));
-                    if (curJson !== this._lastEmittedJsonStr || curSpriteKeyStr !== this._lastEmittedSpriteKeyStr) {
+                    const curTab = this._getActiveTabIndex();
+                    if (
+                        curJson !== this._lastEmittedJsonStr ||
+                        curSpriteKeyStr !== this._lastEmittedSpriteKeyStr ||
+                        curTab !== this._lastEmittedTabIndex
+                    ) {
                         needsEmit = true;
                     }
                 } catch {
@@ -1349,6 +1570,7 @@ class DreamerLiveBridge {
         }
 
         const activeSpriteKey = getActiveSpriteKey(this._vm);
+        const activeTabIndex = this._getActiveTabIndex();
         const viewport = this._workspace ? {
             x: this._workspace.scrollX,
             y: this._workspace.scrollY,
@@ -1360,11 +1582,13 @@ class DreamerLiveBridge {
         this._localRevisionCounter += 1;
         this._lastEmittedJsonStr = jsonStr;
         this._lastEmittedSpriteKeyStr = JSON.stringify(activeSpriteKey);
+        this._lastEmittedTabIndex = activeTabIndex;
 
         const message = {
             type: 'LOCAL_STATE_CHANGED',
             revisionHint: this._localRevisionCounter,
             activeSpriteKey,
+            activeTabIndex,
             blockCount: countAllBlocks(this._vm),
             projectJson,
             extraAssets,
