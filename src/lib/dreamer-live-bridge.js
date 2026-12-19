@@ -215,6 +215,8 @@ class DreamerLiveBridge {
         this._lastStageFingerprint = '';
 
         this._knownTemplateAssetIds = new Set();
+        this._extraAssetBase64Cache = new Map();
+        this._remoteKeyReleaseTimers = new Map();
         this._pendingInboundQueue = [];
         this._pendingRemoteState = null;
         this._pendingRunCommands = [];
@@ -236,6 +238,8 @@ class DreamerLiveBridge {
         this._cleanupDomListeners = null;
 
         this._handleWindowMessage = this._handleWindowMessage.bind(this);
+        this._handleWindowBlur = this._handleWindowBlur.bind(this);
+        this._handleWindowFocus = this._handleWindowFocus.bind(this);
         this._handleDocumentKeyDown = this._handleDocumentKeyDown.bind(this);
         this._handleDocumentKeyUp = this._handleDocumentKeyUp.bind(this);
         this._handleProjectChanged = this._handleProjectChanged.bind(this);
@@ -249,11 +253,47 @@ class DreamerLiveBridge {
                 getSafeOriginFromUrl(new URLSearchParams(window.location.search).get('parentOrigin')) ||
                 getSafeOriginFromUrl(document.referrer);
             window.addEventListener('message', this._handleWindowMessage);
+            window.addEventListener('blur', this._handleWindowBlur);
+            window.addEventListener('focus', this._handleWindowFocus);
             window.addEventListener('keydown', this._handleDocumentKeyDown, true);
             window.addEventListener('keyup', this._handleDocumentKeyUp, true);
             window.loadScratchProject = (buffer, title) => this.loadSb3Buffer(buffer, title);
             window.__DREAMER_BRIDGE__ = this;
         }
+    }
+
+    _clearRemoteKeyReleaseTimers () {
+        if (!this._remoteKeyReleaseTimers || this._remoteKeyReleaseTimers.size === 0) return;
+        for (const timer of this._remoteKeyReleaseTimers.values()) {
+            clearTimeout(timer);
+        }
+        this._remoteKeyReleaseTimers.clear();
+    }
+
+    _handleWindowBlur () {
+        if (!this._parentOrigin) return;
+        this._postToParent({ type: 'IFRAME_WINDOW_BLUR' });
+    }
+
+    _handleWindowFocus () {
+        if (!this._parentOrigin) return;
+        this._postToParent({ type: 'IFRAME_WINDOW_FOCUS' });
+    }
+
+    _scheduleViewportRefresh () {
+        if (typeof requestAnimationFrame !== 'function') return;
+        requestAnimationFrame(() => {
+            try {
+                if (this._workspace && typeof this._workspace.resize === 'function') {
+                    this._workspace.resize();
+                }
+                if (this._vm && this._vm.renderer && typeof this._vm.renderer.draw === 'function') {
+                    this._vm.renderer.draw();
+                }
+            } catch {
+                // ignore resize/draw errors during teardown
+            }
+        });
     }
 
     isReadOnly () {
@@ -322,6 +362,7 @@ class DreamerLiveBridge {
     }
 
     detachVm () {
+        this._clearRemoteKeyReleaseTimers();
         if (this._runtimeSyncInterval) {
             clearInterval(this._runtimeSyncInterval);
             this._runtimeSyncInterval = null;
@@ -477,6 +518,7 @@ class DreamerLiveBridge {
             this._enqueueRunCommand(data);
             break;
         case 'STOP_ALL':
+            this._clearRemoteKeyReleaseTimers();
             if (this._vm && typeof this._vm.stopAll === 'function') {
                 this._isReplayingRunCommand = true;
                 try {
@@ -485,6 +527,9 @@ class DreamerLiveBridge {
                     this._isReplayingRunCommand = false;
                 }
             }
+            break;
+        case 'FLUSH_LOCAL_STATE':
+            this._handleFlushLocalState(data);
             break;
         case 'REQUEST_SNAPSHOT':
             this._handleRequestSnapshot(data);
@@ -505,11 +550,13 @@ class DreamerLiveBridge {
             return false;
         }
         try {
+            this._clearRemoteKeyReleaseTimers();
             this._isApplyingRemoteState = true;
             if (this._defaultLoadPromise) {
                 await this._defaultLoadPromise.catch(() => {});
             }
             await this._vm.loadProject(buffer);
+            this._extraAssetBase64Cache.clear();
             if (title && this._store) {
                 const cleanTitle = String(title).replace(/\.sb[23]?$/i, '').slice(0, 100);
                 this._store.dispatch(setProjectTitle(cleanTitle));
@@ -538,10 +585,12 @@ class DreamerLiveBridge {
         this._hasExternalProject = true;
         this._isApplyingRemoteState = true;
         try {
+            this._clearRemoteKeyReleaseTimers();
             if (this._defaultLoadPromise) {
                 await this._defaultLoadPromise.catch(() => {});
             }
             this._knownTemplateAssetIds.clear();
+            this._extraAssetBase64Cache.clear();
             if (data.assetCache && typeof data.assetCache === 'object') {
                 this._registerAssetsInStorage(data.assetCache, true);
             }
@@ -610,6 +659,7 @@ class DreamerLiveBridge {
         }
 
         this._applyWorkspaceLockState();
+        this._scheduleViewportRefresh();
     }
 
     _enqueueRemoteState (data) {
@@ -705,6 +755,7 @@ class DreamerLiveBridge {
 
             this._applyWorkspaceLockState();
             this._syncEmissionBaselines();
+            this._scheduleViewportRefresh();
         } catch (err) {
             console.error('[DreamerLiveBridge] APPLY_REMOTE_STATE failed:', err);
         } finally {
@@ -762,24 +813,38 @@ class DreamerLiveBridge {
     }
 
     _extractExtraAssets () {
-        if (!this._vm || !Array.isArray(this._vm.assets)) return {};
+        if (!this._vm || !Array.isArray(this._vm.assets)) {
+            return { extra: {}, oversizedAssets: [] };
+        }
+        const MAX_EXTRA_ASSET_BYTES = 1080000;
         const extra = {};
+        const oversizedAssets = [];
         for (const asset of this._vm.assets) {
             if (!asset || !asset.assetId || !asset.dataFormat || !asset.data) continue;
             const md5ext = `${asset.assetId}.${asset.dataFormat}`;
             if (this._knownTemplateAssetIds.has(asset.assetId) || this._knownTemplateAssetIds.has(md5ext)) {
                 continue;
             }
-            if (extra[md5ext]) continue;
+            if (extra[md5ext] || oversizedAssets.includes(md5ext)) continue;
+            const byteLen = asset.data.byteLength || asset.data.length || 0;
+            if (byteLen > MAX_EXTRA_ASSET_BYTES) {
+                oversizedAssets.push(md5ext);
+                continue;
+            }
+            let base64 = this._extraAssetBase64Cache.get(md5ext);
+            if (!base64) {
+                base64 = uint8ArrayToBase64(asset.data);
+                this._extraAssetBase64Cache.set(md5ext, base64);
+            }
             extra[md5ext] = {
                 assetId: asset.assetId,
                 md5ext,
                 dataFormat: asset.dataFormat,
                 assetType: asset.assetType && asset.assetType.name ? asset.assetType.name : '',
-                base64: uint8ArrayToBase64(asset.data)
+                base64
             };
         }
-        return extra;
+        return { extra, oversizedAssets };
     }
 
     _syncEmissionBaselines () {
@@ -1139,6 +1204,7 @@ class DreamerLiveBridge {
                 }
                 break;
             case 'stop_all':
+                this._clearRemoteKeyReleaseTimers();
                 if (typeof this._vm.stopAll === 'function') {
                     this._vm.stopAll();
                 }
@@ -1167,10 +1233,29 @@ class DreamerLiveBridge {
             }
             case 'io_key':
                 if (data.key && typeof this._vm.postIOData === 'function') {
+                    const keyStr = String(data.key);
+                    const isDown = Boolean(data.isDown);
+                    const existingTimer = this._remoteKeyReleaseTimers.get(keyStr);
+                    if (existingTimer) {
+                        clearTimeout(existingTimer);
+                        this._remoteKeyReleaseTimers.delete(keyStr);
+                    }
                     this._vm.postIOData('keyboard', {
-                        key: String(data.key),
-                        isDown: Boolean(data.isDown)
+                        key: keyStr,
+                        isDown
                     });
+                    if (isDown) {
+                        const releaseTimer = setTimeout(() => {
+                            this._remoteKeyReleaseTimers.delete(keyStr);
+                            if (this._vm && typeof this._vm.postIOData === 'function') {
+                                this._vm.postIOData('keyboard', {
+                                    key: keyStr,
+                                    isDown: false
+                                });
+                            }
+                        }, 1500);
+                        this._remoteKeyReleaseTimers.set(keyStr, releaseTimer);
+                    }
                 }
                 break;
             case 'stage_sync':
@@ -1213,12 +1298,44 @@ class DreamerLiveBridge {
         }, 450);
     }
 
-    _emitLocalStateNow () {
-        if (!this._vm || this.isReadOnly()) return;
-        if (this._isDefaultProjectLoading || this._isApplyingRemoteState || Date.now() < this._remoteEchoSuppressUntil) return;
-        if (this._workspace && typeof this._workspace.isDragging === 'function' && this._workspace.isDragging()) {
+    _handleFlushLocalState (data) {
+        const requestId = data && data.requestId ? data.requestId : null;
+        const hadPendingTimer = Boolean(this._emitDebounceTimer);
+        if (this._emitDebounceTimer) {
+            clearTimeout(this._emitDebounceTimer);
+            this._emitDebounceTimer = null;
+        }
+        let emitted = false;
+        if (this._vm && !this.isReadOnly()) {
+            let needsEmit = hadPendingTimer;
+            if (!needsEmit) {
+                try {
+                    const curJson = this._vm.toJSON();
+                    const curSpriteKeyStr = JSON.stringify(getActiveSpriteKey(this._vm));
+                    if (curJson !== this._lastEmittedJsonStr || curSpriteKeyStr !== this._lastEmittedSpriteKeyStr) {
+                        needsEmit = true;
+                    }
+                } catch {
+                    // ignore comparison error
+                }
+            }
+            if (needsEmit) {
+                emitted = this._emitLocalStateNow(true);
+            }
+        }
+        this._postToParent({
+            type: 'FLUSH_LOCAL_STATE_RESULT',
+            requestId,
+            emitted
+        });
+    }
+
+    _emitLocalStateNow (force = false) {
+        if (!this._vm || this.isReadOnly()) return false;
+        if (!force && (this._isDefaultProjectLoading || this._isApplyingRemoteState || Date.now() < this._remoteEchoSuppressUntil)) return false;
+        if (!force && this._workspace && typeof this._workspace.isDragging === 'function' && this._workspace.isDragging()) {
             this._scheduleLocalStateEmit();
-            return;
+            return false;
         }
 
         let jsonStr = '';
@@ -1228,7 +1345,7 @@ class DreamerLiveBridge {
             projectJson = JSON.parse(jsonStr);
         } catch (err) {
             console.error('[DreamerLiveBridge] Failed serializing local project:', err);
-            return;
+            return false;
         }
 
         const activeSpriteKey = getActiveSpriteKey(this._vm);
@@ -1238,19 +1355,26 @@ class DreamerLiveBridge {
             scale: this._workspace.scale
         } : null;
 
+        const { extra: extraAssets, oversizedAssets } = this._extractExtraAssets();
+
         this._localRevisionCounter += 1;
         this._lastEmittedJsonStr = jsonStr;
         this._lastEmittedSpriteKeyStr = JSON.stringify(activeSpriteKey);
 
-        this._postToParent({
+        const message = {
             type: 'LOCAL_STATE_CHANGED',
             revisionHint: this._localRevisionCounter,
             activeSpriteKey,
             blockCount: countAllBlocks(this._vm),
             projectJson,
-            extraAssets: this._extractExtraAssets(),
+            extraAssets,
             viewport
-        });
+        };
+        if (oversizedAssets.length > 0) {
+            message.oversizedAssets = oversizedAssets;
+        }
+        this._postToParent(message);
+        return true;
     }
 
     _handleRequestSnapshot (data) {
@@ -1309,6 +1433,14 @@ class DreamerLiveBridge {
             img.onerror = () => finish(rawDataUrl);
             img.src = rawDataUrl;
         });
+
+        if (!this._isProjectRunning && typeof this._vm.runtime.renderer.draw === 'function') {
+            try {
+                this._vm.runtime.renderer.draw();
+            } catch {
+                // ignore idle draw error
+            }
+        }
     }
 
     async _handleExportSb3 (data) {
