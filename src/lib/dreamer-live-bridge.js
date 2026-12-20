@@ -218,6 +218,8 @@ class DreamerLiveBridge {
         this._remoteEchoSuppressUntil = 0;
         this._localRevisionCounter = 0;
         this._lastEmittedJsonStr = '';
+        this._lastLoadedProjectJsonStr = '';
+        this._hasLocalRuntimeDrift = false;
         this._lastEmittedSpriteKeyStr = '';
         this._lastActiveSpriteKeyStr = '';
         this._lastEditingTargetPropsFingerprint = '';
@@ -372,25 +374,39 @@ class DreamerLiveBridge {
     _applyWorkspaceViewport (vp) {
         if (!this._workspace || !vp || typeof vp !== 'object') return;
         try {
-            if (typeof vp.scale === 'number' && Number.isFinite(vp.scale) && vp.scale > 0) {
+            const currentScale = Number(this._workspace.scale) || 1;
+            const hasScale = typeof vp.scale === 'number' && Number.isFinite(vp.scale) && vp.scale > 0;
+            const scaleChanged = hasScale && Math.abs(vp.scale - currentScale) > 0.001;
+
+            const currentX = Number(this._workspace.scrollX) || 0;
+            const currentY = Number(this._workspace.scrollY) || 0;
+            const nextX = typeof vp.x === 'number' && Number.isFinite(vp.x) ? vp.x : currentX;
+            const nextY = typeof vp.y === 'number' && Number.isFinite(vp.y) ? vp.y : currentY;
+            const posChanged = Math.abs(nextX - currentX) > 1 || Math.abs(nextY - currentY) > 1;
+
+            if (!scaleChanged && !posChanged) {
+                return;
+            }
+
+            if (scaleChanged) {
                 if (typeof this._workspace.setScale === 'function') {
                     this._workspace.setScale(vp.scale);
                 } else {
                     this._workspace.scale = vp.scale;
                 }
             }
-            const nextX = typeof vp.x === 'number' && Number.isFinite(vp.x) ? vp.x : this._workspace.scrollX;
-            const nextY = typeof vp.y === 'number' && Number.isFinite(vp.y) ? vp.y : this._workspace.scrollY;
             this._workspace.scrollX = nextX;
             this._workspace.scrollY = nextY;
             if (typeof this._workspace.translate === 'function') {
                 this._workspace.translate(nextX, nextY);
             }
-            if (this._workspace.scrollbar && typeof this._workspace.scrollbar.resize === 'function') {
-                this._workspace.scrollbar.resize();
-            }
-            if (typeof this._workspace.resize === 'function') {
-                this._workspace.resize();
+            if (scaleChanged) {
+                if (this._workspace.scrollbar && typeof this._workspace.scrollbar.resize === 'function') {
+                    this._workspace.scrollbar.resize();
+                }
+                if (typeof this._workspace.resize === 'function') {
+                    this._workspace.resize();
+                }
             }
         } catch {
             // ignore viewport apply error
@@ -727,6 +743,12 @@ class DreamerLiveBridge {
             }
             await this._vm.loadProject(buffer);
             this._extraAssetBase64Cache.clear();
+            try {
+                this._lastLoadedProjectJsonStr = this._vm.toJSON();
+            } catch {
+                this._lastLoadedProjectJsonStr = '';
+            }
+            this._hasLocalRuntimeDrift = false;
             if (title && this._store) {
                 const cleanTitle = String(title).replace(/\.sb[23]?$/i, '').slice(0, 100);
                 this._store.dispatch(setProjectTitle(cleanTitle));
@@ -775,6 +797,12 @@ class DreamerLiveBridge {
                     : data.projectJson;
                 await this._vm.loadProject(payload);
             }
+            try {
+                this._lastLoadedProjectJsonStr = this._vm.toJSON();
+            } catch {
+                this._lastLoadedProjectJsonStr = '';
+            }
+            this._hasLocalRuntimeDrift = false;
             this._recordTemplateAssetsFromVm();
             this._syncEmissionBaselines();
             this._applyWorkspaceLockState();
@@ -826,8 +854,17 @@ class DreamerLiveBridge {
             }
         }
 
+        const prevReadOnly = this.isReadOnly();
+        const modeChanged = this._lockMode !== normalizedMode;
+        const camChanged = this._allowCameraAi !== effectiveCameraAi;
+        if (!modeChanged && !camChanged) {
+            return;
+        }
+
         this._lockMode = normalizedMode;
         this._allowCameraAi = effectiveCameraAi;
+        const nextReadOnly = this.isReadOnly();
+        const readOnlyChanged = prevReadOnly !== nextReadOnly;
 
         if (this._store) {
             this._store.dispatch(setDreamerLockMode(normalizedMode, effectiveCameraAi));
@@ -842,8 +879,12 @@ class DreamerLiveBridge {
             }
         }
 
-        this._applyWorkspaceLockState();
-        this._scheduleViewportRefresh();
+        if (readOnlyChanged || this._vmListenersAttached === nextReadOnly) {
+            this._applyWorkspaceLockState();
+        }
+        if (readOnlyChanged) {
+            this._scheduleViewportRefresh();
+        }
     }
 
     _enqueueRemoteState (data) {
@@ -894,7 +935,9 @@ class DreamerLiveBridge {
                     : data.projectJson;
                 const incomingJsonStr = JSON.stringify(projectObj);
                 const currentJsonStr = this._vm.toJSON();
-                if (incomingJsonStr === currentJsonStr) {
+                const sameAsLoaded = Boolean(this._lastLoadedProjectJsonStr) && incomingJsonStr === this._lastLoadedProjectJsonStr;
+                const sameAsCurrent = incomingJsonStr === currentJsonStr;
+                if (sameAsLoaded || sameAsCurrent) {
                     return;
                 }
 
@@ -907,6 +950,8 @@ class DreamerLiveBridge {
                 } : null;
 
                 await this._vm.loadProject(projectObj);
+                this._lastLoadedProjectJsonStr = incomingJsonStr;
+                this._hasLocalRuntimeDrift = false;
 
                 const restoredTarget = resolveTargetBySpriteKey(this._vm, studentSpriteKey) ||
                     (data.activeSpriteKey ? resolveTargetBySpriteKey(this._vm, data.activeSpriteKey) : null);
@@ -928,22 +973,42 @@ class DreamerLiveBridge {
                 return;
             }
 
+            let didLoadProject = false;
             if (data.projectJson) {
                 const projectObj = typeof data.projectJson === 'string'
                     ? JSON.parse(data.projectJson)
                     : data.projectJson;
                 const incomingJsonStr = JSON.stringify(projectObj);
                 const currentJsonStr = this._vm.toJSON();
+                const sameAsLoaded = Boolean(this._lastLoadedProjectJsonStr) && incomingJsonStr === this._lastLoadedProjectJsonStr;
+                const sameAsCurrent = incomingJsonStr === currentJsonStr;
 
-                if (incomingJsonStr !== currentJsonStr) {
+                if (!sameAsLoaded && !sameAsCurrent) {
                     await this._vm.loadProject(projectObj);
+                    this._lastLoadedProjectJsonStr = incomingJsonStr;
+                    this._hasLocalRuntimeDrift = false;
+                    didLoadProject = true;
+                } else if (sameAsLoaded && this._hasLocalRuntimeDrift) {
+                    this._clearRemoteKeyReleaseTimers();
+                    if (typeof this._vm.stopAll === 'function') {
+                        this._isReplayingRunCommand = true;
+                        try {
+                            this._vm.stopAll();
+                        } finally {
+                            this._isReplayingRunCommand = false;
+                        }
+                    }
+                    this._syncStageTargetsFromProjectJson(projectObj);
+                    this._hasLocalRuntimeDrift = false;
                 }
             }
 
+            let spriteChanged = false;
             if (data.activeSpriteKey) {
                 const resolved = resolveTargetBySpriteKey(this._vm, data.activeSpriteKey);
                 if (resolved && (!this._vm.editingTarget || this._vm.editingTarget.id !== resolved.id)) {
                     this._vm.setEditingTarget(resolved.id);
+                    spriteChanged = true;
                 }
             }
 
@@ -952,8 +1017,10 @@ class DreamerLiveBridge {
                 this._setActiveTabIndex(targetTab);
             }
 
-            // Allow onWorkspaceUpdate tick to settle, then apply exact teacher viewport & locks
-            await new Promise(resolve => setTimeout(resolve, 0));
+            // Only yield a tick when loadProject or editingTarget change actually triggered a workspace update
+            if (didLoadProject || spriteChanged) {
+                await new Promise(resolve => setTimeout(resolve, 0));
+            }
 
             if (this._workspace && data.viewport && (
                 this._lockMode === LOCK_MODES.LECTURE ||
@@ -962,13 +1029,18 @@ class DreamerLiveBridge {
                 this._applyWorkspaceViewport(data.viewport);
             }
 
-            if (this._vm.renderer && (!this._vm.runtime.threads || this._vm.runtime.threads.length === 0)) {
+            if (didLoadProject && this._vm.renderer && (!this._vm.runtime.threads || this._vm.runtime.threads.length === 0)) {
                 this._vm.renderer.draw();
             }
 
-            this._applyWorkspaceLockState();
+            const readOnly = this.isReadOnly();
+            if (didLoadProject || this._vmListenersAttached === readOnly) {
+                this._applyWorkspaceLockState();
+            }
             this._syncEmissionBaselines();
-            this._scheduleViewportRefresh();
+            if (didLoadProject) {
+                this._scheduleViewportRefresh();
+            }
         } catch (err) {
             console.error('[DreamerLiveBridge] APPLY_REMOTE_STATE failed:', err);
         } finally {
@@ -1078,7 +1150,8 @@ class DreamerLiveBridge {
     _handleProjectChanged () {
         if (this._isDefaultProjectLoading || this._isApplyingRemoteState || Date.now() < this._remoteEchoSuppressUntil) return;
         if (this.isReadOnly()) return;
-        this._scheduleLocalStateEmit(keyChanged ? 180 : 450);
+        this._lastLoadedProjectJsonStr = '';
+        this._scheduleLocalStateEmit(450);
     }
 
     _handleTargetsUpdate () {
@@ -1341,8 +1414,69 @@ class DreamerLiveBridge {
         this._runtimePatched = true;
     }
 
+    _syncStageTargetsFromProjectJson (projectObj) {
+        if (!this._vm || !this._vm.runtime || !projectObj || !Array.isArray(projectObj.targets)) {
+            return;
+        }
+        try {
+            for (const item of projectObj.targets) {
+                if (!item || typeof item !== 'object') continue;
+                const target = resolveTargetBySpriteKey(this._vm, {
+                    isStage: Boolean(item.isStage),
+                    name: item.name
+                });
+                if (!target) continue;
+
+                if (!target.isStage) {
+                    if (typeof item.x === 'number' && typeof item.y === 'number' && typeof target.setXY === 'function') {
+                        target.setXY(item.x, item.y, true);
+                    }
+                    if (typeof item.direction === 'number' && typeof target.setDirection === 'function') {
+                        target.setDirection(item.direction);
+                    }
+                    if (typeof item.size === 'number' && typeof target.setSize === 'function') {
+                        target.setSize(item.size);
+                    }
+                    if (typeof item.visible === 'boolean' && typeof target.setVisible === 'function') {
+                        target.setVisible(item.visible);
+                    }
+                }
+                if (typeof item.currentCostume === 'number' && typeof target.setCostume === 'function') {
+                    target.setCostume(item.currentCostume);
+                }
+                if (typeof target.clearEffects === 'function') {
+                    target.clearEffects();
+                }
+                if (item.variables && typeof item.variables === 'object' && target.variables) {
+                    for (const [varId, varTuple] of Object.entries(item.variables)) {
+                        if (!Array.isArray(varTuple) || varTuple.length < 2) continue;
+                        const val = varTuple[1];
+                        if (
+                            target.variables[varId] &&
+                            target.variables[varId].type === '' &&
+                            (typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean')
+                        ) {
+                            target.variables[varId].value = val;
+                        }
+                    }
+                }
+            }
+            if (this._vm.renderer && typeof this._vm.renderer.draw === 'function') {
+                this._vm.renderer.draw();
+            }
+            if (typeof this._vm.emitTargetsUpdate === 'function') {
+                this._vm.emitTargetsUpdate(false);
+            }
+        } catch {
+            // ignore in-place stage restore errors
+        }
+    }
+
     _handleProjectRunStart () {
         this._isProjectRunning = true;
+        if (this._lockMode === LOCK_MODES.EXPLORE) {
+            this._hasLocalRuntimeDrift = true;
+        }
         if (this._runtimeSyncInterval) {
             clearInterval(this._runtimeSyncInterval);
             this._runtimeSyncInterval = null;
@@ -1494,13 +1628,14 @@ class DreamerLiveBridge {
         if (this._workspace && typeof this._workspace.isDragging === 'function' && this._workspace.isDragging()) {
             return;
         }
+        this._lastLoadedProjectJsonStr = '';
         this._scheduleLocalStateEmit();
     }
 
     notifyViewportChanged () {
         if (this._isDefaultProjectLoading || this._isApplyingRemoteState || Date.now() < this._remoteEchoSuppressUntil) return;
         if (this.isReadOnly()) return;
-        this._scheduleLocalStateEmit(keyChanged ? 180 : 450);
+        this._scheduleLocalStateEmit(220);
     }
 
     _scheduleLocalStateEmit (delayMs = 450) {
