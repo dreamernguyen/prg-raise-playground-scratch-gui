@@ -226,7 +226,19 @@ class DreamerLiveBridge {
         this._lastStageFingerprint = '';
 
         this._knownTemplateAssetIds = new Set();
+        this._knownSyncedBlockIds = new Set();
         this._extraAssetBase64Cache = new Map();
+        this._lastCategoryId = '';
+        this._lastFlyoutOffset = 0;
+        this._wasDraggingBlock = false;
+        this._dragGhostEl = null;
+        this._dragGhostKey = '';
+        this._dragGhostClearTimer = null;
+        this._dimmedBlockSvg = null;
+        this._origToolboxSetSelectedItem = null;
+        this._origToolboxSetSelectedById = null;
+        this._cleanupFlyoutScroll = null;
+        this._lastFlyoutEmitAt = 0;
         this._remoteKeyReleaseTimers = new Map();
         this._pendingInboundQueue = [];
         this._pendingRemoteState = null;
@@ -270,9 +282,9 @@ class DreamerLiveBridge {
             window.addEventListener('message', this._handleWindowMessage);
             window.addEventListener('blur', this._handleWindowBlur);
             window.addEventListener('focus', this._handleWindowFocus);
-            window.addEventListener('pointermove', this._handlePointerMove, { passive: true });
-            window.addEventListener('pointerdown', this._handlePointerDown, { passive: true });
-            window.addEventListener('pointerup', this._handlePointerUp, { passive: true });
+            window.addEventListener('pointermove', this._handlePointerMove, { capture: true, passive: true });
+            window.addEventListener('pointerdown', this._handlePointerDown, { capture: true, passive: true });
+            window.addEventListener('pointerup', this._handlePointerUp, { capture: true, passive: true });
             window.addEventListener('pointerleave', this._handlePointerLeave, { passive: true });
             window.addEventListener('keydown', this._handleDocumentKeyDown, true);
             window.addEventListener('keyup', this._handleDocumentKeyUp, true);
@@ -314,60 +326,495 @@ class DreamerLiveBridge {
         };
     }
 
-    _emitPointerState ({ x, y, visible, pressed }) {
+    _readToolboxState () {
+        const tb = this._workspace && this._workspace.toolbox_;
+        if (!tb) {
+            return { categoryId: '', flyoutOffset: 0 };
+        }
+        let categoryId = '';
+        let flyoutOffset = 0;
+        try {
+            if (typeof tb.getSelectedCategoryId === 'function') {
+                categoryId = String(tb.getSelectedCategoryId() || '').trim().slice(0, 64);
+            }
+            if (typeof tb.getCategoryScrollOffset === 'function') {
+                const rawOff = Number(tb.getCategoryScrollOffset());
+                if (Number.isFinite(rawOff) && rawOff > 0) {
+                    flyoutOffset = Math.min(50000, Math.round(rawOff));
+                }
+            }
+        } catch {
+            // ignore toolbox read errors
+        }
+        return { categoryId, flyoutOffset };
+    }
+
+    _refreshKnownSyncedBlockIds () {
+        this._knownSyncedBlockIds.clear();
+        if (!this._vm || !this._vm.runtime || !Array.isArray(this._vm.runtime.targets)) return;
+        for (const target of this._vm.runtime.targets) {
+            if (!target || !target.isOriginal || !target.blocks || !target.blocks._blocks) continue;
+            for (const blkId of Object.keys(target.blocks._blocks)) {
+                this._knownSyncedBlockIds.add(blkId);
+            }
+        }
+    }
+
+    _captureActiveDragInfo (event) {
+        if (!this._workspace || typeof this._workspace.isDragging !== 'function' || !this._workspace.isDragging()) {
+            return null;
+        }
+        try {
+            const gesture = this._workspace.currentGesture_;
+            const dragBlock =
+                (gesture && gesture.blockDragger_ && gesture.blockDragger_.draggingBlock_) ||
+                (this._ScratchBlocks && this._ScratchBlocks.selected) ||
+                null;
+            if (!dragBlock) return null;
+
+            const blockId = String(dragBlock.id || '').slice(0, 128);
+            const blockType = String(dragBlock.type || '').slice(0, 128);
+            const isFromFlyout = Boolean(gesture && gesture.flyout_) || !this._knownSyncedBlockIds.has(blockId);
+            const source = isFromFlyout ? 'flyout' : 'workspace';
+
+            let stackCount = 1;
+            if (typeof dragBlock.getDescendants === 'function') {
+                stackCount = Math.max(1, Math.min(200, dragBlock.getDescendants(false).length || 1));
+            }
+            const label = String(
+                typeof dragBlock.toString === 'function' ? dragBlock.toString(80) : (blockType || '')
+            ).slice(0, 120);
+            const colour = String(
+                typeof dragBlock.getColour === 'function' ? dragBlock.getColour() : '#4C97FF'
+            ).slice(0, 32);
+            const colourTertiary = String(
+                typeof dragBlock.getColourTertiary === 'function' ? dragBlock.getColourTertiary() : '#3373CC'
+            ).slice(0, 32);
+
+            let grabX = 28;
+            let grabY = 16;
+            const scale = Number(this._workspace.scale) || 1;
+            const svgRoot = typeof dragBlock.getSvgRoot === 'function' ? dragBlock.getSvgRoot() : null;
+            if (svgRoot && typeof svgRoot.getBoundingClientRect === 'function' && event) {
+                const rect = svgRoot.getBoundingClientRect();
+                if (Number.isFinite(rect.left) && Number.isFinite(event.clientX)) {
+                    grabX = Math.round(Math.max(-2000, Math.min(2000, (event.clientX - rect.left) / scale)));
+                }
+                if (Number.isFinite(rect.top) && Number.isFinite(event.clientY)) {
+                    grabY = Math.round(Math.max(-2000, Math.min(2000, (event.clientY - rect.top) / scale)));
+                }
+            }
+
+            return {
+                active: true,
+                source,
+                blockId,
+                blockType,
+                label,
+                colour,
+                colourTertiary,
+                stackCount,
+                grabX,
+                grabY
+            };
+        } catch {
+            return null;
+        }
+    }
+
+    _attachToolboxHooks () {
+        this._detachToolboxHooks();
+        const tb = this._workspace && this._workspace.toolbox_;
+        if (!tb) return;
+
+        const bridge = this;
+        const emitIfToolboxChanged = (force = true) => {
+            if (!bridge._streamPointer || bridge.isReadOnly() || bridge._isApplyingRemoteState || !bridge._parentOrigin) {
+                return;
+            }
+            const { categoryId, flyoutOffset } = bridge._readToolboxState();
+            if (!force && categoryId === bridge._lastCategoryId && Math.abs(flyoutOffset - bridge._lastFlyoutOffset) < 10) {
+                return;
+            }
+            bridge._lastCategoryId = categoryId;
+            bridge._lastFlyoutOffset = flyoutOffset;
+            bridge._emitPointerState({
+                x: bridge._lastPointerX >= 0 ? bridge._lastPointerX : 0.12,
+                y: bridge._lastPointerY >= 0 ? bridge._lastPointerY : 0.35,
+                visible: true,
+                pressed: bridge._isPointerDown,
+                categoryId,
+                flyoutOffset
+            });
+        };
+
+        if (typeof tb.setSelectedItem === 'function') {
+            this._origToolboxSetSelectedItem = tb.setSelectedItem.bind(tb);
+            tb.setSelectedItem = function (...args) {
+                const res = bridge._origToolboxSetSelectedItem(...args);
+                setTimeout(() => emitIfToolboxChanged(false), 0);
+                return res;
+            };
+        }
+        if (typeof tb.setSelectedCategoryById === 'function') {
+            this._origToolboxSetSelectedById = tb.setSelectedCategoryById.bind(tb);
+            tb.setSelectedCategoryById = function (...args) {
+                const res = bridge._origToolboxSetSelectedById(...args);
+                setTimeout(() => emitIfToolboxChanged(false), 0);
+                return res;
+            };
+        }
+
+        const flyoutHandler = () => {
+            if (!bridge._streamPointer || bridge.isReadOnly() || bridge._isApplyingRemoteState || !bridge._parentOrigin) {
+                return;
+            }
+            const now = Date.now();
+            if (now - bridge._lastFlyoutEmitAt < 140) return;
+            bridge._lastFlyoutEmitAt = now;
+            setTimeout(() => emitIfToolboxChanged(false), 30);
+        };
+
+        if (this._blocksContainer) {
+            const onFlyoutEvent = (ev) => {
+                const target = ev && ev.target;
+                if (!target || typeof target.closest !== 'function') return;
+                if (target.closest('.blocklyFlyout, .blocklyFlyoutScrollbar')) {
+                    flyoutHandler();
+                }
+            };
+            this._blocksContainer.addEventListener('wheel', onFlyoutEvent, { capture: true, passive: true });
+            this._blocksContainer.addEventListener('scroll', onFlyoutEvent, { capture: true, passive: true });
+            this._cleanupFlyoutScroll = () => {
+                if (this._blocksContainer) {
+                    this._blocksContainer.removeEventListener('wheel', onFlyoutEvent, true);
+                    this._blocksContainer.removeEventListener('scroll', onFlyoutEvent, true);
+                }
+            };
+        }
+    }
+
+    _detachToolboxHooks () {
+        if (this._cleanupFlyoutScroll) {
+            this._cleanupFlyoutScroll();
+            this._cleanupFlyoutScroll = null;
+        }
+        const tb = this._workspace && this._workspace.toolbox_;
+        if (tb) {
+            if (this._origToolboxSetSelectedItem) {
+                tb.setSelectedItem = this._origToolboxSetSelectedItem;
+            }
+            if (this._origToolboxSetSelectedById) {
+                tb.setSelectedCategoryById = this._origToolboxSetSelectedById;
+            }
+        }
+        this._origToolboxSetSelectedItem = null;
+        this._origToolboxSetSelectedById = null;
+    }
+
+    _clearRemoteDragGhost () {
+        if (this._dragGhostClearTimer) {
+            clearTimeout(this._dragGhostClearTimer);
+            this._dragGhostClearTimer = null;
+        }
+        if (this._dimmedBlockSvg) {
+            try {
+                this._dimmedBlockSvg.style.opacity = '';
+            } catch {
+                // ignore detached svg
+            }
+            this._dimmedBlockSvg = null;
+        }
+        if (this._dragGhostEl && this._dragGhostEl.parentNode) {
+            this._dragGhostEl.parentNode.removeChild(this._dragGhostEl);
+        }
+        this._dragGhostEl = null;
+        this._dragGhostKey = '';
+    }
+
+    _renderRemoteDragGhost (cursor) {
+        if (typeof document === 'undefined' || !cursor || !cursor.drag || !cursor.drag.active) {
+            return;
+        }
+        if (this._dragGhostClearTimer) {
+            clearTimeout(this._dragGhostClearTimer);
+            this._dragGhostClearTimer = null;
+        }
+
+        const drag = cursor.drag;
+        const scale = Number(this._workspace && this._workspace.scale) || 0.675;
+        const key = `${drag.source || ''}|${drag.blockId || ''}|${drag.blockType || ''}|${drag.label || ''}|${drag.stackCount || 1}`;
+
+        if (!this._dragGhostEl || this._dragGhostKey !== key) {
+            if (this._dimmedBlockSvg) {
+                try {
+                    this._dimmedBlockSvg.style.opacity = '';
+                } catch {
+                    // ignore
+                }
+                this._dimmedBlockSvg = null;
+            }
+
+            const wrapper = this._dragGhostEl || document.createElement('div');
+            wrapper.id = 'dreamer-remote-drag-ghost';
+            wrapper.style.position = 'fixed';
+            wrapper.style.left = '0';
+            wrapper.style.top = '0';
+            wrapper.style.zIndex = '9999';
+            wrapper.style.pointerEvents = 'none';
+            wrapper.style.willChange = 'transform';
+            wrapper.style.transition = 'transform 85ms linear, opacity 180ms ease';
+            wrapper.style.opacity = '0.96';
+            wrapper.style.filter = 'drop-shadow(0 10px 18px rgba(15, 23, 42, 0.32))';
+            while (wrapper.firstChild) {
+                wrapper.removeChild(wrapper.firstChild);
+            }
+
+            let sourceBlock = null;
+            if (this._workspace) {
+                if (drag.source === 'workspace' && drag.blockId && typeof this._workspace.getBlockById === 'function') {
+                    sourceBlock = this._workspace.getBlockById(drag.blockId) || null;
+                    if (sourceBlock && typeof sourceBlock.getSvgRoot === 'function') {
+                        const rootEl = sourceBlock.getSvgRoot();
+                        if (rootEl && rootEl.style) {
+                            rootEl.style.opacity = '0.35';
+                            this._dimmedBlockSvg = rootEl;
+                        }
+                    }
+                }
+                if (!sourceBlock && drag.blockType && typeof this._workspace.getFlyout === 'function') {
+                    const flyout = this._workspace.getFlyout();
+                    const flyWs = flyout && typeof flyout.getWorkspace === 'function' ? flyout.getWorkspace() : null;
+                    if (flyWs && typeof flyWs.getTopBlocks === 'function') {
+                        const tops = flyWs.getTopBlocks(false) || [];
+                        sourceBlock = tops.find(b => b && b.type === drag.blockType) || null;
+                    }
+                }
+            }
+
+            let renderedSvg = false;
+            if (sourceBlock && typeof sourceBlock.getSvgRoot === 'function') {
+                try {
+                    const svgRoot = sourceBlock.getSvgRoot();
+                    const bbox = svgRoot && typeof svgRoot.getBBox === 'function' ? svgRoot.getBBox() : null;
+                    if (svgRoot && bbox && bbox.width > 0 && bbox.height > 0) {
+                        const svgNs = 'http://www.w3.org/2000/svg';
+                        const svg = document.createElementNS(svgNs, 'svg');
+                        svg.setAttribute('class', 'blocklySvg');
+                        svg.setAttribute('viewBox', `${bbox.x - 4} ${bbox.y - 4} ${bbox.width + 8} ${bbox.height + 8}`);
+                        svg.setAttribute('width', String(Math.round((bbox.width + 8) * scale)));
+                        svg.setAttribute('height', String(Math.round((bbox.height + 8) * scale)));
+                        svg.style.overflow = 'visible';
+                        svg.style.background = 'transparent';
+                        svg.style.display = 'block';
+
+                        const clone = svgRoot.cloneNode(true);
+                        clone.removeAttribute('transform');
+                        clone.removeAttribute('id');
+                        if (clone.style) {
+                            clone.style.opacity = '1';
+                        }
+                        const idNodes = clone.querySelectorAll ? clone.querySelectorAll('[id]') : [];
+                        for (let i = 0; i < idNodes.length; i++) {
+                            idNodes[i].removeAttribute('id');
+                        }
+                        svg.appendChild(clone);
+                        wrapper.appendChild(svg);
+                        renderedSvg = true;
+                    }
+                } catch {
+                    renderedSvg = false;
+                }
+            }
+
+            if (!renderedSvg) {
+                const pill = document.createElement('div');
+                pill.style.display = 'inline-flex';
+                pill.style.alignItems = 'center';
+                pill.style.gap = '6px';
+                pill.style.padding = '7px 12px';
+                pill.style.borderRadius = '8px';
+                pill.style.background = drag.colour || '#4C97FF';
+                pill.style.border = `2px solid ${drag.colourTertiary || '#3373CC'}`;
+                pill.style.color = '#ffffff';
+                pill.style.fontFamily = '"Helvetica Neue", Helvetica, Arial, sans-serif';
+                pill.style.fontSize = '12px';
+                pill.style.fontWeight = '700';
+                pill.style.whiteSpace = 'nowrap';
+                pill.textContent = drag.label || drag.blockType || 'Block';
+
+                if (Number(drag.stackCount) > 1) {
+                    const badge = document.createElement('span');
+                    badge.style.padding = '1px 6px';
+                    badge.style.borderRadius = '999px';
+                    badge.style.background = 'rgba(0,0,0,0.22)';
+                    badge.style.fontSize = '11px';
+                    badge.textContent = `+${Number(drag.stackCount) - 1}`;
+                    pill.appendChild(badge);
+                }
+                wrapper.appendChild(pill);
+            }
+
+            if (!wrapper.parentNode && document.body) {
+                document.body.appendChild(wrapper);
+            }
+            this._dragGhostEl = wrapper;
+            this._dragGhostKey = key;
+        } else {
+            this._dragGhostEl.style.opacity = '0.96';
+        }
+
+        const vw = Math.max(1, (typeof window !== 'undefined' && window.innerWidth) || 1);
+        const vh = Math.max(1, (typeof window !== 'undefined' && window.innerHeight) || 1);
+        const grabX = Number.isFinite(Number(drag.grabX)) ? Number(drag.grabX) : 28;
+        const grabY = Number.isFinite(Number(drag.grabY)) ? Number(drag.grabY) : 16;
+        const left = Math.round(cursor.x * vw - grabX * scale - 4 * scale);
+        const top = Math.round(cursor.y * vh - grabY * scale - 4 * scale);
+        this._dragGhostEl.style.transform = `translate3d(${left}px, ${top}px, 0) scale(1.02)`;
+    }
+
+    _applyRemoteCursor (cursor) {
+        if (this._lockMode !== LOCK_MODES.LECTURE && this._lockMode !== LOCK_MODES.SPOTLIGHT_VIEWER) {
+            this._clearRemoteDragGhost();
+            return;
+        }
+        if (!cursor) {
+            this._clearRemoteDragGhost();
+            return;
+        }
+
+        // 1. Sync toolbox category & relative flyout scroll (even if cursor temporarily faded)
+        const tb = this._workspace && this._workspace.toolbox_;
+        const targetCategoryId = String(cursor.categoryId || '').trim();
+        if (tb && targetCategoryId) {
+            try {
+                const currentCat = typeof tb.getSelectedCategoryId === 'function'
+                    ? String(tb.getSelectedCategoryId() || '').trim()
+                    : '';
+                if (currentCat !== targetCategoryId && typeof tb.setSelectedCategoryById === 'function') {
+                    tb.setSelectedCategoryById(targetCategoryId);
+                }
+                if (
+                    typeof cursor.flyoutOffset === 'number' &&
+                    Number.isFinite(cursor.flyoutOffset) &&
+                    typeof tb.getCategoryPositionById === 'function' &&
+                    typeof tb.setFlyoutScrollPos === 'function'
+                ) {
+                    const catPos = Number(tb.getCategoryPositionById(targetCategoryId));
+                    if (Number.isFinite(catPos)) {
+                        const targetScroll = Math.max(0, catPos + Math.max(0, cursor.flyoutOffset));
+                        const currentScroll = typeof tb.getCategoryScrollOffset === 'function'
+                            ? catPos + (Number(tb.getCategoryScrollOffset()) || 0)
+                            : targetScroll;
+                        if (Math.abs(targetScroll - currentScroll) > 8) {
+                            tb.setFlyoutScrollPos(targetScroll);
+                        }
+                    }
+                }
+            } catch {
+                // ignore toolbox sync errors
+            }
+        }
+
+        // 2. Render or clear live dragged-block SVG ghost
+        if (cursor.visible && cursor.drag && cursor.drag.active) {
+            this._renderRemoteDragGhost(cursor);
+            return;
+        }
+
+        if (!cursor.visible) {
+            this._clearRemoteDragGhost();
+            return;
+        }
+
+        // Teacher just released the dragged block: fade softly up to 450ms until APPLY_REMOTE_STATE clears it
+        if (this._dragGhostEl && !this._dragGhostClearTimer) {
+            this._dragGhostEl.style.opacity = '0.7';
+            this._dragGhostClearTimer = setTimeout(() => {
+                this._dragGhostClearTimer = null;
+                this._clearRemoteDragGhost();
+            }, 450);
+        }
+    }
+
+    _emitPointerState ({ x, y, visible, pressed, categoryId, flyoutOffset, drag }) {
         if (!this._parentOrigin) return;
-        this._postToParent({
+        const tbState = this._readToolboxState();
+        const finalCat = typeof categoryId === 'string' ? categoryId : tbState.categoryId;
+        const finalOff = typeof flyoutOffset === 'number' ? flyoutOffset : tbState.flyoutOffset;
+        this._lastCategoryId = finalCat;
+        this._lastFlyoutOffset = finalOff;
+        const payload = {
             type: 'POINTER_STATE',
             x,
             y,
             visible: Boolean(visible),
             pressed: Boolean(pressed),
+            categoryId: finalCat,
+            flyoutOffset: finalOff,
             ts: Date.now()
-        });
+        };
+        if (drag && drag.active) {
+            payload.drag = drag;
+        }
+        this._postToParent(payload);
     }
 
     _handlePointerMove (event) {
         if (!this._streamPointer || this.isReadOnly() || !this._parentOrigin) return;
+        const drag = this._isPointerDown ? this._captureActiveDragInfo(event) : null;
+        const throttleMs = drag ? 80 : 110;
         const now = Date.now();
-        if (now - this._lastPointerEmitAt < 110) return;
+        if (now - this._lastPointerEmitAt < throttleMs) return;
         const { x, y } = this._normalizePointerCoords(event);
-        if (Math.abs(x - this._lastPointerX) < 0.004 && Math.abs(y - this._lastPointerY) < 0.004) {
+        const dragChanged = Boolean(drag) !== this._wasDraggingBlock;
+        if (!dragChanged && Math.abs(x - this._lastPointerX) < 0.004 && Math.abs(y - this._lastPointerY) < 0.004) {
             return;
         }
+        this._wasDraggingBlock = Boolean(drag);
         this._lastPointerEmitAt = now;
         this._lastPointerX = x;
         this._lastPointerY = y;
-        this._emitPointerState({ x, y, visible: true, pressed: this._isPointerDown });
+        this._emitPointerState({ x, y, visible: true, pressed: this._isPointerDown, drag });
     }
 
     _handlePointerDown (event) {
         if (!this._streamPointer || this.isReadOnly() || !this._parentOrigin) return;
         this._isPointerDown = true;
+        const drag = this._captureActiveDragInfo(event);
+        this._wasDraggingBlock = Boolean(drag);
         const { x, y } = this._normalizePointerCoords(event);
         this._lastPointerEmitAt = Date.now();
         this._lastPointerX = x;
         this._lastPointerY = y;
-        this._emitPointerState({ x, y, visible: true, pressed: true });
+        this._emitPointerState({ x, y, visible: true, pressed: true, drag });
     }
 
     _handlePointerUp (event) {
         if (!this._streamPointer || this.isReadOnly() || !this._parentOrigin) return;
+        const wasDragging = this._wasDraggingBlock;
         this._isPointerDown = false;
+        this._wasDraggingBlock = false;
         const { x, y } = this._normalizePointerCoords(event);
         this._lastPointerEmitAt = Date.now();
         this._lastPointerX = x;
         this._lastPointerY = y;
-        this._emitPointerState({ x, y, visible: true, pressed: false });
+        this._emitPointerState({ x, y, visible: true, pressed: false, drag: null });
+        if (wasDragging && this._emitDebounceTimer) {
+            this._scheduleLocalStateEmit(180);
+        }
     }
 
     _handlePointerLeave () {
         this._isPointerDown = false;
+        this._wasDraggingBlock = false;
         if (!this._streamPointer || !this._parentOrigin) return;
         this._emitPointerState({
             x: this._lastPointerX >= 0 ? this._lastPointerX : 0.5,
             y: this._lastPointerY >= 0 ? this._lastPointerY : 0.5,
             visible: false,
-            pressed: false
+            pressed: false,
+            drag: null
         });
     }
 
@@ -593,12 +1040,15 @@ class DreamerLiveBridge {
         if (this._blocksContainer) {
             this._attachBlockContainerGuards(this._blocksContainer);
         }
+        this._attachToolboxHooks();
 
         this._applyWorkspaceLockState();
         this._maybeAnnounceReady();
     }
 
     detachBlocksWorkspace () {
+        this._clearRemoteDragGhost();
+        this._detachToolboxHooks();
         if (this._cleanupDomListeners) {
             this._cleanupDomListeners();
             this._cleanupDomListeners = null;
@@ -699,6 +1149,9 @@ class DreamerLiveBridge {
             break;
         case 'APPLY_REMOTE_STATE':
             this._enqueueRemoteState(data);
+            break;
+        case 'APPLY_REMOTE_CURSOR':
+            this._applyRemoteCursor(data.cursor);
             break;
         case 'APPLY_RUN_COMMAND':
             this._enqueueRunCommand(data);
@@ -863,6 +1316,9 @@ class DreamerLiveBridge {
 
         this._lockMode = normalizedMode;
         this._allowCameraAi = effectiveCameraAi;
+        if (normalizedMode !== LOCK_MODES.LECTURE && normalizedMode !== LOCK_MODES.SPOTLIGHT_VIEWER) {
+            this._clearRemoteDragGhost();
+        }
         const nextReadOnly = this.isReadOnly();
         const readOnlyChanged = prevReadOnly !== nextReadOnly;
 
@@ -1038,6 +1494,7 @@ class DreamerLiveBridge {
                 this._applyWorkspaceLockState();
             }
             this._syncEmissionBaselines();
+            this._clearRemoteDragGhost();
             if (didLoadProject) {
                 this._scheduleViewportRefresh();
             }
@@ -1145,6 +1602,7 @@ class DreamerLiveBridge {
         this._lastEmittedTabIndex = this._getActiveTabIndex();
         this._lastKnownTabIndex = this._lastEmittedTabIndex;
         this._lastEditingTargetPropsFingerprint = computeEditingTargetPropsFingerprint(this._vm);
+        this._refreshKnownSyncedBlockIds();
     }
 
     _handleProjectChanged () {
@@ -1718,6 +2176,7 @@ class DreamerLiveBridge {
         this._lastEmittedJsonStr = jsonStr;
         this._lastEmittedSpriteKeyStr = JSON.stringify(activeSpriteKey);
         this._lastEmittedTabIndex = activeTabIndex;
+        this._refreshKnownSyncedBlockIds();
 
         const message = {
             type: 'LOCAL_STATE_CHANGED',
