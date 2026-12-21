@@ -239,6 +239,14 @@ class DreamerLiveBridge {
         this._origToolboxSetSelectedById = null;
         this._cleanupFlyoutScroll = null;
         this._lastFlyoutEmitAt = 0;
+        this._cursorEl = null;
+        this._cursorStyleInjected = false;
+        this._cursorRole = '';
+        this._cursorLabelText = '';
+        this._cursorPressed = false;
+        this._cursorRippleEl = null;
+        this._cursorArrowPath = null;
+        this._cursorBadgeEl = null;
         this._remoteKeyReleaseTimers = new Map();
         this._pendingInboundQueue = [];
         this._pendingRemoteState = null;
@@ -532,7 +540,255 @@ class DreamerLiveBridge {
         this._dragGhostKey = '';
     }
 
-    _renderRemoteDragGhost (cursor) {
+    _ensureCursorStyle () {
+        if (this._cursorStyleInjected || typeof document === 'undefined' || !document.head) return;
+        const style = document.createElement('style');
+        style.id = 'dreamer-remote-cursor-style';
+        style.textContent = '@keyframes dreamerCursorPing { 0% { transform: translate(-50%, -50%) scale(0.5); opacity: 0.9; } 100% { transform: translate(-50%, -50%) scale(1.9); opacity: 0; } }';
+        document.head.appendChild(style);
+        this._cursorStyleInjected = true;
+    }
+
+    _capturePointerPosition (event) {
+        const { x, y } = this._normalizePointerCoords(event);
+        const clientX = Number(event && event.clientX);
+        const clientY = Number(event && event.clientY);
+        let zone = '';
+        let wsX = 0;
+        let wsY = 0;
+
+        if (!Number.isFinite(clientX) || !Number.isFinite(clientY)) {
+            return { x, y, zone, wsX, wsY };
+        }
+
+        try {
+            const target = event && event.target;
+            const inFlyout = Boolean(target && typeof target.closest === 'function' && target.closest('.blocklyFlyout'));
+            const inCategoryMenu = Boolean(target && typeof target.closest === 'function' && target.closest('.scratchCategoryMenu'));
+
+            if (this._getActiveTabIndex() === 0 && this._workspace && !inCategoryMenu) {
+                if (inFlyout && typeof this._workspace.getFlyout === 'function') {
+                    const flyout = this._workspace.getFlyout();
+                    const flyWs = flyout && typeof flyout.getWorkspace === 'function' ? flyout.getWorkspace() : null;
+                    const flyCanvas = flyWs && typeof flyWs.getCanvas === 'function' ? flyWs.getCanvas() : null;
+                    const ctm = flyCanvas && typeof flyCanvas.getScreenCTM === 'function' ? flyCanvas.getScreenCTM() : null;
+                    if (ctm && Math.abs(ctm.a) > 0.05 && Math.abs(ctm.d) > 0.05) {
+                        zone = 'flyout';
+                        wsX = Math.round(((clientX - ctm.e) / ctm.a) * 10) / 10;
+                        wsY = Math.round(((clientY - ctm.f) / ctm.d) * 10) / 10;
+                    }
+                } else if (typeof this._workspace.getParentSvg === 'function' && typeof this._workspace.getCanvas === 'function') {
+                    const parentSvg = this._workspace.getParentSvg();
+                    const rect = parentSvg && typeof parentSvg.getBoundingClientRect === 'function'
+                        ? parentSvg.getBoundingClientRect()
+                        : null;
+                    const insideMainSvg = rect &&
+                        clientX >= rect.left && clientX <= rect.right &&
+                        clientY >= rect.top && clientY <= rect.bottom;
+                    if (insideMainSvg && !inFlyout) {
+                        const canvas = this._workspace.getCanvas();
+                        const ctm = canvas && typeof canvas.getScreenCTM === 'function' ? canvas.getScreenCTM() : null;
+                        if (ctm && Math.abs(ctm.a) > 0.05 && Math.abs(ctm.d) > 0.05) {
+                            zone = 'ws';
+                            wsX = Math.round(((clientX - ctm.e) / ctm.a) * 10) / 10;
+                            wsY = Math.round(((clientY - ctm.f) / ctm.d) * 10) / 10;
+                        }
+                    }
+                }
+            }
+
+            if (!zone && this._vm && this._vm.runtime && this._vm.runtime.renderer && this._vm.runtime.renderer.canvas) {
+                const stageCanvas = this._vm.runtime.renderer.canvas;
+                if (typeof stageCanvas.getBoundingClientRect === 'function') {
+                    const sRect = stageCanvas.getBoundingClientRect();
+                    if (
+                        sRect.width > 0 && sRect.height > 0 &&
+                        clientX >= sRect.left && clientX <= sRect.right &&
+                        clientY >= sRect.top && clientY <= sRect.bottom
+                    ) {
+                        zone = 'stage';
+                        wsX = Math.round((((clientX - sRect.left) / sRect.width) * 1000) * 10) / 10;
+                        wsY = Math.round((((clientY - sRect.top) / sRect.height) * 1000) * 10) / 10;
+                    }
+                }
+            }
+        } catch {
+            // fallback to viewport-normalized x,y
+        }
+
+        return { x, y, zone, wsX, wsY };
+    }
+
+    _resolveRemotePointerPixels (cursor) {
+        const vw = Math.max(1, (typeof window !== 'undefined' && window.innerWidth) || 1);
+        const vh = Math.max(1, (typeof window !== 'undefined' && window.innerHeight) || 1);
+        let rx = Math.max(0, Math.min(1, Number(cursor && cursor.x) || 0)) * vw;
+        let ry = Math.max(0, Math.min(1, Number(cursor && cursor.y) || 0)) * vh;
+
+        const zone = String((cursor && cursor.zone) || '').trim();
+        const wsX = Number(cursor && cursor.wsX);
+        const wsY = Number(cursor && cursor.wsY);
+        const hasWsCoords = Number.isFinite(wsX) && Number.isFinite(wsY);
+
+        try {
+            if (zone === 'ws' && hasWsCoords && this._getActiveTabIndex() === 0 &&
+                this._workspace && typeof this._workspace.getCanvas === 'function') {
+                const canvas = this._workspace.getCanvas();
+                const ctm = canvas && typeof canvas.getScreenCTM === 'function' ? canvas.getScreenCTM() : null;
+                if (ctm && Math.abs(ctm.a) > 0.05 && Math.abs(ctm.d) > 0.05) {
+                    rx = ctm.e + wsX * ctm.a;
+                    ry = ctm.f + wsY * ctm.d;
+                }
+            } else if (zone === 'flyout' && hasWsCoords && this._getActiveTabIndex() === 0 &&
+                this._workspace && typeof this._workspace.getFlyout === 'function') {
+                const flyout = this._workspace.getFlyout();
+                const flyWs = flyout && typeof flyout.getWorkspace === 'function' ? flyout.getWorkspace() : null;
+                const flyCanvas = flyWs && typeof flyWs.getCanvas === 'function' ? flyWs.getCanvas() : null;
+                const ctm = flyCanvas && typeof flyCanvas.getScreenCTM === 'function' ? flyCanvas.getScreenCTM() : null;
+                if (ctm && Math.abs(ctm.a) > 0.05 && Math.abs(ctm.d) > 0.05) {
+                    rx = ctm.e + wsX * ctm.a;
+                    ry = ctm.f + wsY * ctm.d;
+                }
+            } else if (zone === 'stage' && hasWsCoords &&
+                this._vm && this._vm.runtime && this._vm.runtime.renderer && this._vm.runtime.renderer.canvas) {
+                const stageCanvas = this._vm.runtime.renderer.canvas;
+                const sRect = typeof stageCanvas.getBoundingClientRect === 'function'
+                    ? stageCanvas.getBoundingClientRect()
+                    : null;
+                if (sRect && sRect.width > 0 && sRect.height > 0) {
+                    rx = sRect.left + (wsX / 1000) * sRect.width;
+                    ry = sRect.top + (wsY / 1000) * sRect.height;
+                }
+            }
+        } catch {
+            // keep viewport-normalized fallback
+        }
+
+        rx = Math.max(-24, Math.min(vw + 24, rx));
+        ry = Math.max(-24, Math.min(vh + 24, ry));
+        return { rx, ry };
+    }
+
+    _clearRemoteCursorOverlay () {
+        if (this._cursorEl && this._cursorEl.parentNode) {
+            this._cursorEl.parentNode.removeChild(this._cursorEl);
+        }
+        this._cursorEl = null;
+        this._cursorRole = '';
+        this._cursorLabelText = '';
+        this._cursorPressed = false;
+        this._cursorRippleEl = null;
+        this._cursorArrowPath = null;
+        this._cursorBadgeEl = null;
+    }
+
+    _renderRemoteCursorOverlay (cursor, rx, ry) {
+        if (typeof document === 'undefined' || !document.body || !cursor || !cursor.visible) {
+            this._clearRemoteCursorOverlay();
+            return;
+        }
+        this._ensureCursorStyle();
+
+        const role = cursor.authorRole === 'student' ? 'student' : 'teacher';
+        const color = role === 'student' ? '#10b981' : '#f97316';
+        const badgeBg = role === 'student' ? '#059669' : '#f97316';
+        const labelText = String(cursor.label || (role === 'student' ? 'Học viên' : 'Thầy')).slice(0, 60);
+        const pressed = Boolean(cursor.pressed);
+
+        if (!this._cursorEl) {
+            const el = document.createElement('div');
+            el.id = 'dreamer-remote-cursor';
+            el.setAttribute('aria-hidden', 'true');
+            el.style.position = 'fixed';
+            el.style.left = '0';
+            el.style.top = '0';
+            el.style.zIndex = '10000';
+            el.style.pointerEvents = 'none';
+            el.style.willChange = 'transform';
+            el.style.transition = 'transform 85ms linear';
+
+            const ripple = document.createElement('span');
+            ripple.style.position = 'absolute';
+            ripple.style.left = '0';
+            ripple.style.top = '0';
+            ripple.style.width = '24px';
+            ripple.style.height = '24px';
+            ripple.style.borderRadius = '9999px';
+            ripple.style.border = `2px solid ${color}`;
+            ripple.style.background = role === 'student' ? 'rgba(16, 185, 129, 0.35)' : 'rgba(249, 115, 22, 0.35)';
+            ripple.style.display = 'none';
+            ripple.style.animation = 'dreamerCursorPing 0.7s ease-out infinite';
+            el.appendChild(ripple);
+
+            const svgNs = 'http://www.w3.org/2000/svg';
+            const svg = document.createElementNS(svgNs, 'svg');
+            svg.setAttribute('width', '20');
+            svg.setAttribute('height', '20');
+            svg.setAttribute('viewBox', '0 0 24 24');
+            svg.setAttribute('fill', 'none');
+            svg.style.display = 'block';
+            svg.style.transform = 'translate(-2px, -2px)';
+            svg.style.filter = 'drop-shadow(0 2px 4px rgba(0, 0, 0, 0.45))';
+            const path = document.createElementNS(svgNs, 'path');
+            path.setAttribute('d', 'M4 3L19.5 11.5L12.2 13.2L9.2 20L4 3Z');
+            path.setAttribute('fill', color);
+            path.setAttribute('stroke', '#ffffff');
+            path.setAttribute('stroke-width', '2');
+            path.setAttribute('stroke-linejoin', 'round');
+            svg.appendChild(path);
+            el.appendChild(svg);
+
+            const badge = document.createElement('span');
+            badge.style.position = 'absolute';
+            badge.style.left = '15px';
+            badge.style.top = '14px';
+            badge.style.padding = '2px 8px';
+            badge.style.borderRadius = '9999px';
+            badge.style.fontFamily = '"Helvetica Neue", Helvetica, Arial, sans-serif';
+            badge.style.fontSize = '10px';
+            badge.style.fontWeight = '900';
+            badge.style.color = '#ffffff';
+            badge.style.background = badgeBg;
+            badge.style.whiteSpace = 'nowrap';
+            badge.style.border = '1px solid rgba(255,255,255,0.75)';
+            badge.style.boxShadow = '0 2px 6px rgba(15, 23, 42, 0.35)';
+            badge.textContent = labelText;
+            el.appendChild(badge);
+
+            document.body.appendChild(el);
+            this._cursorEl = el;
+            this._cursorRippleEl = ripple;
+            this._cursorArrowPath = path;
+            this._cursorBadgeEl = badge;
+            this._cursorRole = role;
+            this._cursorLabelText = labelText;
+            this._cursorPressed = pressed;
+        } else {
+            if (this._cursorRole !== role) {
+                if (this._cursorArrowPath) this._cursorArrowPath.setAttribute('fill', color);
+                if (this._cursorBadgeEl) this._cursorBadgeEl.style.background = badgeBg;
+                if (this._cursorRippleEl) {
+                    this._cursorRippleEl.style.border = `2px solid ${color}`;
+                    this._cursorRippleEl.style.background = role === 'student' ? 'rgba(16, 185, 129, 0.35)' : 'rgba(249, 115, 22, 0.35)';
+                }
+                this._cursorRole = role;
+            }
+            if (this._cursorLabelText !== labelText && this._cursorBadgeEl) {
+                this._cursorBadgeEl.textContent = labelText;
+                this._cursorLabelText = labelText;
+            }
+            if (this._cursorPressed !== pressed && this._cursorRippleEl) {
+                this._cursorPressed = pressed;
+            }
+        }
+
+        if (this._cursorRippleEl) {
+            this._cursorRippleEl.style.display = pressed ? 'block' : 'none';
+        }
+        this._cursorEl.style.transform = `translate3d(${Math.round(rx)}px, ${Math.round(ry)}px, 0)`;
+    }
+
+    _renderRemoteDragGhost (cursor, rxOverride, ryOverride) {
         if (typeof document === 'undefined' || !cursor || !cursor.drag || !cursor.drag.active) {
             return;
         }
@@ -664,23 +920,35 @@ class DreamerLiveBridge {
             this._dragGhostEl.style.opacity = '0.96';
         }
 
-        const vw = Math.max(1, (typeof window !== 'undefined' && window.innerWidth) || 1);
-        const vh = Math.max(1, (typeof window !== 'undefined' && window.innerHeight) || 1);
+        const resolved = (typeof rxOverride === 'number' && typeof ryOverride === 'number')
+            ? { rx: rxOverride, ry: ryOverride }
+            : this._resolveRemotePointerPixels(cursor);
         const grabX = Number.isFinite(Number(drag.grabX)) ? Number(drag.grabX) : 28;
         const grabY = Number.isFinite(Number(drag.grabY)) ? Number(drag.grabY) : 16;
-        const left = Math.round(cursor.x * vw - grabX * scale - 4 * scale);
-        const top = Math.round(cursor.y * vh - grabY * scale - 4 * scale);
+        const left = Math.round(resolved.rx - grabX * scale - 4 * scale);
+        const top = Math.round(resolved.ry - grabY * scale - 4 * scale);
         this._dragGhostEl.style.transform = `translate3d(${left}px, ${top}px, 0) scale(1.02)`;
     }
 
     _applyRemoteCursor (cursor) {
-        if (this._lockMode !== LOCK_MODES.LECTURE && this._lockMode !== LOCK_MODES.SPOTLIGHT_VIEWER) {
+        if (!this.isReadOnly()) {
+            this._clearRemoteCursorOverlay();
             this._clearRemoteDragGhost();
             return;
         }
         if (!cursor) {
+            this._clearRemoteCursorOverlay();
             this._clearRemoteDragGhost();
             return;
+        }
+
+        // 0. Sync active editor tab (Code/Costumes/Sounds) in presentation/inspect view
+        if (
+            (this._lockMode === LOCK_MODES.LECTURE || this._lockMode === LOCK_MODES.SPOTLIGHT_VIEWER) &&
+            typeof cursor.activeTabIndex === 'number' &&
+            Number.isFinite(cursor.activeTabIndex)
+        ) {
+            this._setActiveTabIndex(cursor.activeTabIndex);
         }
 
         // 1. Sync toolbox category & relative flyout scroll (even if cursor temporarily faded)
@@ -716,18 +984,23 @@ class DreamerLiveBridge {
             }
         }
 
-        // 2. Render or clear live dragged-block SVG ghost
-        if (cursor.visible && cursor.drag && cursor.drag.active) {
-            this._renderRemoteDragGhost(cursor);
-            return;
-        }
-
         if (!cursor.visible) {
+            this._clearRemoteCursorOverlay();
             this._clearRemoteDragGhost();
             return;
         }
 
-        // Teacher just released the dragged block: fade softly up to 450ms until APPLY_REMOTE_STATE clears it
+        // 2. Render exact CTM-mapped Figma cursor overlay inside iframe
+        const { rx, ry } = this._resolveRemotePointerPixels(cursor);
+        this._renderRemoteCursorOverlay(cursor, rx, ry);
+
+        // 3. Render or fade live dragged-block SVG ghost anchored to the exact same (rx, ry)
+        if (cursor.drag && cursor.drag.active) {
+            this._renderRemoteDragGhost(cursor, rx, ry);
+            return;
+        }
+
+        // Teacher/student just released the dragged block: fade softly up to 450ms until APPLY_REMOTE_STATE clears it
         if (this._dragGhostEl && !this._dragGhostClearTimer) {
             this._dragGhostEl.style.opacity = '0.7';
             this._dragGhostClearTimer = setTimeout(() => {
@@ -737,11 +1010,13 @@ class DreamerLiveBridge {
         }
     }
 
-    _emitPointerState ({ x, y, visible, pressed, categoryId, flyoutOffset, drag }) {
+    _emitPointerState ({ x, y, visible, pressed, categoryId, flyoutOffset, drag, zone, wsX, wsY, activeTabIndex }) {
         if (!this._parentOrigin) return;
         const tbState = this._readToolboxState();
         const finalCat = typeof categoryId === 'string' ? categoryId : tbState.categoryId;
         const finalOff = typeof flyoutOffset === 'number' ? flyoutOffset : tbState.flyoutOffset;
+        const finalTab = typeof activeTabIndex === 'number' ? activeTabIndex : this._getActiveTabIndex();
+        const finalZone = typeof zone === 'string' ? zone : '';
         this._lastCategoryId = finalCat;
         this._lastFlyoutOffset = finalOff;
         const payload = {
@@ -752,8 +1027,14 @@ class DreamerLiveBridge {
             pressed: Boolean(pressed),
             categoryId: finalCat,
             flyoutOffset: finalOff,
+            zone: finalZone,
+            activeTabIndex: finalTab,
             ts: Date.now()
         };
+        if (finalZone && Number.isFinite(Number(wsX)) && Number.isFinite(Number(wsY))) {
+            payload.wsX = Number(wsX);
+            payload.wsY = Number(wsY);
+        }
         if (drag && drag.active) {
             payload.drag = drag;
         }
@@ -766,16 +1047,25 @@ class DreamerLiveBridge {
         const throttleMs = drag ? 80 : 110;
         const now = Date.now();
         if (now - this._lastPointerEmitAt < throttleMs) return;
-        const { x, y } = this._normalizePointerCoords(event);
+        const pos = this._capturePointerPosition(event);
         const dragChanged = Boolean(drag) !== this._wasDraggingBlock;
-        if (!dragChanged && Math.abs(x - this._lastPointerX) < 0.004 && Math.abs(y - this._lastPointerY) < 0.004) {
+        if (!dragChanged && Math.abs(pos.x - this._lastPointerX) < 0.004 && Math.abs(pos.y - this._lastPointerY) < 0.004) {
             return;
         }
         this._wasDraggingBlock = Boolean(drag);
         this._lastPointerEmitAt = now;
-        this._lastPointerX = x;
-        this._lastPointerY = y;
-        this._emitPointerState({ x, y, visible: true, pressed: this._isPointerDown, drag });
+        this._lastPointerX = pos.x;
+        this._lastPointerY = pos.y;
+        this._emitPointerState({
+            x: pos.x,
+            y: pos.y,
+            zone: pos.zone,
+            wsX: pos.wsX,
+            wsY: pos.wsY,
+            visible: true,
+            pressed: this._isPointerDown,
+            drag
+        });
     }
 
     _handlePointerDown (event) {
@@ -783,11 +1073,20 @@ class DreamerLiveBridge {
         this._isPointerDown = true;
         const drag = this._captureActiveDragInfo(event);
         this._wasDraggingBlock = Boolean(drag);
-        const { x, y } = this._normalizePointerCoords(event);
+        const pos = this._capturePointerPosition(event);
         this._lastPointerEmitAt = Date.now();
-        this._lastPointerX = x;
-        this._lastPointerY = y;
-        this._emitPointerState({ x, y, visible: true, pressed: true, drag });
+        this._lastPointerX = pos.x;
+        this._lastPointerY = pos.y;
+        this._emitPointerState({
+            x: pos.x,
+            y: pos.y,
+            zone: pos.zone,
+            wsX: pos.wsX,
+            wsY: pos.wsY,
+            visible: true,
+            pressed: true,
+            drag
+        });
     }
 
     _handlePointerUp (event) {
@@ -795,11 +1094,20 @@ class DreamerLiveBridge {
         const wasDragging = this._wasDraggingBlock;
         this._isPointerDown = false;
         this._wasDraggingBlock = false;
-        const { x, y } = this._normalizePointerCoords(event);
+        const pos = this._capturePointerPosition(event);
         this._lastPointerEmitAt = Date.now();
-        this._lastPointerX = x;
-        this._lastPointerY = y;
-        this._emitPointerState({ x, y, visible: true, pressed: false, drag: null });
+        this._lastPointerX = pos.x;
+        this._lastPointerY = pos.y;
+        this._emitPointerState({
+            x: pos.x,
+            y: pos.y,
+            zone: pos.zone,
+            wsX: pos.wsX,
+            wsY: pos.wsY,
+            visible: true,
+            pressed: false,
+            drag: null
+        });
         if (wasDragging && this._emitDebounceTimer) {
             this._scheduleLocalStateEmit(180);
         }
@@ -969,6 +1277,15 @@ class DreamerLiveBridge {
                 ) {
                     return;
                 }
+                if (this._streamPointer && !this.isReadOnly()) {
+                    this._emitPointerState({
+                        x: this._lastPointerX >= 0 ? this._lastPointerX : 0.08,
+                        y: this._lastPointerY >= 0 ? this._lastPointerY : 0.06,
+                        visible: true,
+                        pressed: false,
+                        activeTabIndex: nextTab
+                    });
+                }
                 this._scheduleLocalStateEmit(180);
             });
         }
@@ -1047,6 +1364,7 @@ class DreamerLiveBridge {
     }
 
     detachBlocksWorkspace () {
+        this._clearRemoteCursorOverlay();
         this._clearRemoteDragGhost();
         this._detachToolboxHooks();
         if (this._cleanupDomListeners) {
@@ -1316,7 +1634,8 @@ class DreamerLiveBridge {
 
         this._lockMode = normalizedMode;
         this._allowCameraAi = effectiveCameraAi;
-        if (normalizedMode !== LOCK_MODES.LECTURE && normalizedMode !== LOCK_MODES.SPOTLIGHT_VIEWER) {
+        if (!this.isReadOnly()) {
+            this._clearRemoteCursorOverlay();
             this._clearRemoteDragGhost();
         }
         const nextReadOnly = this.isReadOnly();
